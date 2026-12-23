@@ -1,0 +1,2761 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+public/
+  py-worker.js
+  tree-sitter-c.wasm
+  tree-sitter-javascript.wasm
+  tree-sitter-python.wasm
+  tree-sitter.wasm
+scripts/
+  copy-pyodide.mjs
+server/
+  index.mjs
+src/
+  ingest/
+    extract.ts
+    github.ts
+  lib/
+    supabase.ts
+  recall/
+    cloze.ts
+    db.ts
+    srs.ts
+  sandbox/
+    js.ts
+    python.ts
+    run.ts
+  stages/
+    Predict.tsx
+  views/
+    Account.tsx
+    Library.tsx
+    Stats.tsx
+    Sync.tsx
+  api.ts
+  App.tsx
+  main.tsx
+  snippets.ts
+  styles.css
+  TypingEngine.tsx
+.dockerignore
+.env.example
+.gitignore
+Dockerfile
+index.html
+LICENSE
+package.json
+README
+README.md
+tsconfig.json
+vite.config.ts
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/lib/supabase.ts">
+import { createClient, type Session } from '@supabase/supabase-js'
+import type { Item, LogEntry } from '../recall/db'
+
+export interface Snapshot {
+  items: Item[]
+  logs: LogEntry[]
+}
+
+const url = import.meta.env.VITE_SUPABASE_URL as string | undefined
+const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string | undefined
+
+export const supabase = url && key ? createClient(url, key) : null
+
+export async function signInWithGoogle(): Promise<void> {
+  if (!supabase) throw new Error('Supabase is not configured')
+  const { error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo: window.location.origin },
+  })
+  if (error) throw error
+}
+
+export async function signInWithMagicLink(email: string): Promise<void> {
+  if (!supabase) throw new Error('Supabase is not configured')
+  const { error } = await supabase.auth.signInWithOtp({
+    email,
+    options: { emailRedirectTo: window.location.origin },
+  })
+  if (error) throw error
+}
+
+export async function signOut(): Promise<void> {
+  if (!supabase) return
+  const { error } = await supabase.auth.signOut()
+  if (error) throw error
+}
+
+export function onAuthChange(cb: (session: Session | null) => void): () => void {
+  if (!supabase) return () => {}
+  void supabase.auth.getSession().then(({ data }) => cb(data.session))
+  const { data } = supabase.auth.onAuthStateChange((_event, session) => cb(session))
+  return () => data.subscription.unsubscribe()
+}
+
+function hydrateItem(item: Item): Item {
+  if (!item.card) return item
+  return {
+    ...item,
+    card: {
+      ...item.card,
+      due: new Date(item.card.due),
+      last_review: item.card.last_review ? new Date(item.card.last_review) : undefined,
+    },
+  }
+}
+
+export function mergeSnapshots(local: Snapshot, remote: Snapshot): Snapshot {
+  const byId = new Map<string, Item>()
+  for (const raw of remote.items) byId.set(raw.id, hydrateItem(raw))
+  for (const loc of local.items) {
+    const rem = byId.get(loc.id)
+    if (!rem || (loc.card?.reps ?? -1) > (rem.card?.reps ?? -1)) byId.set(loc.id, loc)
+  }
+  const logMap = new Map<string, LogEntry>()
+  for (const l of [...remote.logs, ...local.logs]) logMap.set(`${l.id}:${l.at}`, l)
+  const logs = [...logMap.values()].sort((a, b) => a.at - b.at)
+  return { items: [...byId.values()], logs }
+}
+
+export async function uploadCloudSnapshot(userId: string, snapshot: Snapshot): Promise<void> {
+  if (!supabase) throw new Error('Supabase is not configured')
+  const { error } = await supabase.from('user_progress').upsert({
+    user_id: userId,
+    snapshot,
+    updated_at: new Date().toISOString(),
+  })
+  if (error) throw error
+}
+
+export async function downloadCloudSnapshot(userId: string): Promise<Snapshot | null> {
+  if (!supabase) throw new Error('Supabase is not configured')
+  const { data, error } = await supabase
+    .from('user_progress')
+    .select('snapshot')
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (error) throw error
+  const snap = data?.snapshot as Partial<Snapshot> | undefined
+  if (!snap || !Array.isArray(snap.items) || !Array.isArray(snap.logs)) return null
+  return { items: snap.items.map(hydrateItem), logs: snap.logs }
+}
+</file>
+
+<file path="src/views/Account.tsx">
+import { useState } from 'react'
+import type { Session } from '@supabase/supabase-js'
+import { signInWithGoogle, signInWithMagicLink, signOut, supabase } from '../lib/supabase'
+
+interface Props {
+  session: Session | null
+  syncMsg: string
+  onSyncNow: () => Promise<void>
+}
+
+export function Account({ session, syncMsg, onSyncNow }: Props) {
+  const [email, setEmail] = useState('')
+  const [status, setStatus] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  if (!supabase) return null
+
+  async function run(fn: () => Promise<void>, okText?: string) {
+    setBusy(true)
+    setStatus('')
+    try {
+      await fn()
+      if (okText) setStatus(okText)
+    } catch (e) {
+      setStatus('⚠ ' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="card stack">
+      <div className="row between">
+        <h2>Cloud Account</h2>
+        {session && <span className="chip">Signed in</span>}
+      </div>
+
+      {session ? (
+        <>
+          <p className="muted">
+            Signed in as <strong>{session.user.email}</strong>. Your FSRS cards, review logs, and snippets sync automatically to Postgres.
+          </p>
+          <div className="row">
+            <button className="btn primary" disabled={busy} onClick={() => void run(onSyncNow)}>
+              Sync now
+            </button>
+            <button className="btn" disabled={busy} onClick={() => void run(signOut, 'Signed out.')}>
+              Sign out
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="muted">
+            Sign in to sync your typing progress across devices. Your local IndexedDB history merges automatically on first sign-in.
+          </p>
+          <div>
+            <button className="btn primary" disabled={busy} onClick={() => void run(signInWithGoogle)}>
+              Continue with Google
+            </button>
+          </div>
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (email.trim()) void run(() => signInWithMagicLink(email.trim()), 'Check your inbox for your magic sign-in link!')
+            }}
+          >
+            <input
+              type="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+            <button className="btn" type="submit" disabled={busy}>
+              Email Magic Link
+            </button>
+          </form>
+        </>
+      )}
+
+      {(status || syncMsg) && <div className="muted small">{status || syncMsg}</div>}
+    </div>
+  )
+}
+</file>
+
+<file path="public/py-worker.js">
+// Classic worker: Pyodide in its own thread so an infinite loop can be killed with worker.terminate().
+const base = new URL('pyodide/', self.location.href).href
+importScripts(base + 'pyodide.js')
+
+const ready = loadPyodide({ indexURL: base })
+ready.then(() => postMessage({ type: 'ready' })).catch((e) => postMessage({ type: 'fatal', error: String(e) }))
+
+onmessage = async (e) => {
+  const { id, code } = e.data
+  const py = await ready
+  const out = []
+  py.setStdout({ batched: (s) => out.push(s) })
+  py.setStderr({ batched: (s) => out.push(s) })
+  const globals = py.globals.get('dict')() // fresh namespace per run
+  try {
+    await py.runPythonAsync(code, { globals })
+    postMessage({ type: 'result', id, ok: true, output: out.join('\n') })
+  } catch (err) {
+    postMessage({ type: 'result', id, ok: false, output: out.join('\n'), error: String(err && err.message ? err.message : err).split('\n').slice(-2).join(' ') })
+  } finally {
+    globals.destroy()
+  }
+}
+</file>
+
+<file path="scripts/copy-pyodide.mjs">
+// Self-host the Pyodide runtime (no CDN dependency, works offline). Runs on `npm install`.
+import { cpSync, existsSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const from = join(root, 'node_modules', 'pyodide')
+const to = join(root, 'public', 'pyodide')
+if (!existsSync(from)) {
+  console.warn('[fluency] pyodide not installed yet; skipping copy')
+  process.exit(0)
+}
+mkdirSync(to, { recursive: true })
+for (const f of ['pyodide.js', 'pyodide.asm.mjs', 'pyodide.asm.wasm', 'python_stdlib.zip', 'pyodide-lock.json']) {
+  cpSync(join(from, f), join(to, f))
+}
+console.log('[fluency] Pyodide runtime copied to public/pyodide')
+</file>
+
+<file path="server/index.mjs">
+// Embedded backend: serves the built app, proxies GitHub (with an optional token), and stores sync snapshots.
+import express from 'express'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const PORT = Number(process.env.PORT ?? 8787)
+const HOST = process.env.HOST ?? '127.0.0.1'
+const TOKEN = process.env.GITHUB_TOKEN || ''
+const DATA_DIR = process.env.DATA_DIR ?? join(root, 'data')
+const DIST = join(root, 'dist')
+
+const app = express()
+app.disable('x-powered-by')
+app.use(express.json({ limit: '6mb' }))
+app.use((_req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' })
+  next()
+})
+
+app.get('/api/health', (_req, res) => res.json({ ok: true, githubToken: Boolean(TOKEN) }))
+
+// ---- GitHub proxy: read-only, allowlisted paths, 60 s cache to spare the rate limit ----
+const GH_ALLOWED = /^\/repos\/[\w.-]+\/[\w.-]+(\/(commits|git\/trees)\/[\w./-]+)?$/
+const cache = new Map()
+app.use('/api/gh', async (req, res) => {
+  if (req.method !== 'GET') return res.sendStatus(405)
+  if (!GH_ALLOWED.test(req.path)) return res.status(403).json({ error: 'path not allowed' })
+  const key = req.url + '|' + (req.get('accept') ?? '')
+  const hit = cache.get(key)
+  if (hit && Date.now() - hit.at < 60_000) return res.status(hit.status).type(hit.type).send(hit.body)
+  try {
+    const upstream = await fetch('https://api.github.com' + req.url, {
+      headers: {
+        Accept: req.get('accept') ?? 'application/vnd.github+json',
+        'User-Agent': 'fluency-app',
+        ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
+      },
+    })
+    const body = await upstream.text()
+    const type = upstream.headers.get('content-type') ?? 'application/json'
+    if (upstream.ok) cache.set(key, { at: Date.now(), status: upstream.status, type, body })
+    res.status(upstream.status).type(type).send(body)
+  } catch {
+    res.status(502).json({ error: 'GitHub unreachable' })
+  }
+})
+
+// ---- Progress sync: one JSON snapshot per random sync code (a bearer secret, not real auth) ----
+const CODE = /^[a-z0-9]{24,48}$/
+const hits = new Map()
+const limited = (ip) => {
+  const now = Date.now()
+  const recent = (hits.get(ip) ?? []).filter((t) => now - t < 60_000)
+  recent.push(now)
+  hits.set(ip, recent)
+  return recent.length > 30
+}
+const fileFor = (code) => join(DATA_DIR, 'sync', `${code}.json`)
+
+app.put('/api/sync/:code', async (req, res) => {
+  if (!CODE.test(req.params.code)) return res.status(400).json({ error: 'bad code' })
+  if (limited(req.ip)) return res.status(429).json({ error: 'slow down' })
+  const { items, logs } = req.body ?? {}
+  if (!Array.isArray(items) || !Array.isArray(logs)) return res.status(400).json({ error: 'bad snapshot' })
+  await mkdir(join(DATA_DIR, 'sync'), { recursive: true })
+  const file = fileFor(req.params.code)
+  await writeFile(file + '.tmp', JSON.stringify({ updatedAt: Date.now(), items, logs }))
+  await rename(file + '.tmp', file) // atomic replace
+  res.json({ ok: true, items: items.length, logs: logs.length })
+})
+
+app.get('/api/sync/:code', async (req, res) => {
+  if (!CODE.test(req.params.code)) return res.status(400).json({ error: 'bad code' })
+  if (limited(req.ip)) return res.status(429).json({ error: 'slow down' })
+  try {
+    res.type('json').send(await readFile(fileFor(req.params.code), 'utf8'))
+  } catch {
+    res.status(404).json({ error: 'no snapshot for this code' })
+  }
+})
+
+// ---- static app (production) ----
+if (existsSync(DIST)) {
+  app.use(express.static(DIST))
+  app.use((_req, res) => res.sendFile(join(DIST, 'index.html')))
+}
+
+app.listen(PORT, HOST, () => console.log(`Fluency API on http://${HOST}:${PORT}${existsSync(DIST) ? ' (serving built app)' : ''}`))
+</file>
+
+<file path="src/ingest/extract.ts">
+import Parser from 'web-tree-sitter'
+import type { Lang, Snippet, Source } from '../snippets'
+
+type SyntaxNode = Parser.SyntaxNode
+
+interface LangConfig {
+  ext: string[]
+  fn: string[]
+  branch: string[]
+  calls: string[]
+  comprehensions: string[]
+  literals: string[]
+}
+
+// Adding a language = one grammar .wasm in /public + one entry here.
+export const LANGS: Record<Lang, LangConfig> = {
+  python: {
+    ext: ['py'],
+    fn: ['function_definition'],
+    branch: ['if_statement', 'for_statement', 'while_statement', 'match_statement', 'conditional_expression', 'try_statement'],
+    calls: ['call'],
+    comprehensions: ['list_comprehension', 'dictionary_comprehension', 'set_comprehension', 'generator_expression'],
+    literals: ['integer', 'float', 'string', 'true', 'false', 'none'],
+  },
+  javascript: {
+    ext: ['js', 'mjs', 'jsx'],
+    fn: ['function_declaration', 'method_definition', 'arrow_function'],
+    branch: ['if_statement', 'for_statement', 'for_in_statement', 'while_statement', 'switch_statement', 'ternary_expression', 'try_statement'],
+    calls: ['call_expression'],
+    comprehensions: [],
+    literals: ['number', 'string', 'template_string', 'true', 'false', 'null'],
+  },
+  c: {
+    ext: ['c', 'h'],
+    fn: ['function_definition'],
+    branch: ['if_statement', 'for_statement', 'while_statement', 'do_statement', 'switch_statement', 'conditional_expression'],
+    calls: ['call_expression'],
+    comprehensions: [],
+    literals: ['number_literal', 'string_literal', 'char_literal'],
+  },
+}
+
+export function langOf(path: string): Lang | undefined {
+  const ext = path.split('.').pop()?.toLowerCase() ?? ''
+  return (Object.keys(LANGS) as Lang[]).find((l) => LANGS[l].ext.includes(ext))
+}
+
+export function fnv1a(text: string): string {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) {
+    h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  }
+  return (h >>> 0).toString(16)
+}
+
+// ---- parser lifecycle: one cached Parser per language, every tree freed ----
+const BASE: string =
+  (globalThis as { __WASM_BASE__?: string }).__WASM_BASE__ ?? import.meta.env?.BASE_URL ?? '/'
+
+let runtime: Promise<void> | null = null
+const parsers = new Map<Lang, Promise<Parser>>()
+
+function getParser(lang: Lang): Promise<Parser> {
+  let pending = parsers.get(lang)
+  if (!pending) {
+    runtime ??= Parser.init({ locateFile: () => BASE + 'tree-sitter.wasm' })
+    pending = runtime.then(async () => {
+      const parser = new Parser()
+      parser.setLanguage(await Parser.Language.load(`${BASE}tree-sitter-${lang}.wasm`))
+      return parser
+    })
+    parsers.set(lang, pending)
+    // A transient fetch failure must not poison the cache forever.
+    pending.catch(() => {
+      parsers.delete(lang)
+      runtime = null
+    })
+  }
+  return pending
+}
+
+/** Parses, runs fn synchronously, then ALWAYS frees the WASM tree. Nodes must not escape fn. */
+export async function withTree<T>(code: string, lang: Lang, fn: (root: SyntaxNode) => T): Promise<T> {
+  const parser = await getParser(lang)
+  const tree = parser.parse(code)
+  try {
+    return fn(tree.rootNode)
+  } finally {
+    tree.delete()
+  }
+}
+
+// ---- AST helpers ----
+function leaves(node: SyntaxNode, out: SyntaxNode[] = []): SyntaxNode[] {
+  if (node.childCount === 0) {
+    out.push(node)
+    return out
+  }
+  for (const child of node.children) leaves(child, out)
+  return out
+}
+
+function hasAncestor(node: SyntaxNode, types: Set<string>): boolean {
+  for (let a = node.parent; a; a = a.parent) {
+    if (types.has(a.type)) return true
+  }
+  return false
+}
+
+function branchDepth(node: SyntaxNode, branch: Set<string>): number {
+  let deepest = 0
+  for (const child of node.namedChildren) deepest = Math.max(deepest, branchDepth(child, branch))
+  return deepest + (branch.has(node.type) ? 1 : 0)
+}
+
+function nameOf(fn: SyntaxNode, lang: Lang): string {
+  if (fn.type === 'arrow_function') return fn.parent?.childForFieldName('name')?.text ?? 'arrow'
+  if (lang === 'c') return fn.childForFieldName('declarator')?.descendantsOfType('identifier')[0]?.text ?? 'function'
+  return fn.childForFieldName('name')?.text ?? 'snippet'
+}
+
+const expandTabs = (s: string): string => s.replace(/\t/g, '  ')
+
+function dedent(text: string, linePrefix: string): string {
+  const lines = text.split('\n').map((l) => expandTabs(l).replace(/\s+$/, ''))
+  if (lines.length < 2) return lines[0] ?? ''
+  const firstIndent = expandTabs(linePrefix.match(/^\s*/)?.[0] ?? '').length
+  const indents = lines.slice(1).filter((l) => l.trim()).map((l) => l.length - l.trimStart().length)
+  const cut = Math.min(firstIndent, ...indents)
+  return [lines[0], ...lines.slice(1).map((l) => l.slice(Math.min(cut, l.length - l.trimStart().length)))].join('\n')
+}
+
+export async function extract(rawCode: string, lang: Lang, source: Source, max = 12): Promise<Snippet[]> {
+  const code = rawCode.replace(/\r\n?/g, '\n')
+  const sourceLines = code.split('\n')
+  const cfg = LANGS[lang]
+  const fnTypes = new Set(cfg.fn)
+  const branchTypes = new Set(cfg.branch)
+
+  return withTree(code, lang, (root) => {
+    const out: Snippet[] = []
+    const seen = new Set<string>()
+
+    for (const fn of root.descendantsOfType(cfg.fn)) {
+      if (out.length >= max) break
+      if (hasAncestor(fn, fnTypes)) continue
+
+      // `const f = () => {}`: take the whole declaration so the name is part of the snippet.
+      const decl = fn.type === 'arrow_function' && fn.parent?.type === 'variable_declarator' && fn.parent.parent ? fn.parent.parent : fn
+      const prefix = (sourceLines[decl.startPosition.row] ?? '').slice(0, decl.startPosition.column)
+      const text = dedent(decl.text, prefix)
+      const lines = text.split('\n').filter((l) => l.trim())
+
+      if (lines.length < 5 || lines.length > 25) continue
+      if (text.length < 80 || text.length > 700) continue
+      if (Math.max(...lines.map((l) => l.length)) > 96) continue
+
+      // Comment share by LINES SPANNED, so a long JSDoc block can't slip through.
+      const commentLines = decl
+        .descendantsOfType('comment')
+        .reduce((n, c) => n + (c.endPosition.row - c.startPosition.row + 1), 0)
+      if (commentLines / (decl.endPosition.row - decl.startPosition.row + 1) > 0.3) continue
+
+      const leafCount = leaves(decl).filter((l) => l.type !== 'comment').length
+      if (decl.descendantsOfType(cfg.literals).length / Math.max(1, leafCount) > 0.4) continue // lookup tables
+
+      if (branchDepth(decl, branchTypes) > 4) continue
+      const substance =
+        decl.descendantsOfType(cfg.branch).length +
+        decl.descendantsOfType(cfg.comprehensions).length +
+        (decl.descendantsOfType(cfg.calls).length >= 2 ? 1 : 0)
+      if (substance === 0) continue
+
+      if (seen.has(text)) continue
+      seen.add(text)
+      out.push({
+        id: `${source.repo ?? 'local'}:${source.path}:${fnv1a(text)}`,
+        lang,
+        title: `${nameOf(fn, lang)} — ${source.path.split('/').pop() ?? source.path}`,
+        code: text,
+        source,
+      })
+    }
+    return out
+  })
+}
+</file>
+
+<file path="src/ingest/github.ts">
+import { extract, langOf } from './extract'
+import type { Snippet, Source } from '../snippets'
+import { backendStatus } from '../api'
+
+const ALLOW = ['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', '0BSD', 'Unlicense']
+const SKIP = /(^|\/)(test|tests|__tests__|dist|build|vendor|node_modules|docs?)\/|\.min\.js$|\.d\.ts$/
+const API = 'https://api.github.com'
+
+interface RepoMeta {
+  default_branch: string
+  license: { spdx_id: string } | null
+}
+interface TreeEntry {
+  path: string
+  type: string
+  size?: number
+}
+
+// Through the embedded backend when present (optional token => 5000 req/h); direct to GitHub otherwise.
+async function gh(path: string, accept = 'application/vnd.github+json'): Promise<Response> {
+  const viaProxy = (await backendStatus()).up
+  const res = await fetch(viaProxy ? `/api/gh${path}` : `${API}${path}`, { headers: { Accept: accept } })
+  if (res.status === 403 || res.status === 429) {
+    throw new Error('GitHub rate limit reached (set GITHUB_TOKEN on the backend for 5000/hour). Try again later.')
+  }
+  if (res.status === 404) throw new Error('Repository not found (or it is private).')
+  if (!res.ok) throw new Error(`GitHub error ${res.status}`)
+  return res
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const a = [...items]
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[a[i], a[j]] = [a[j], a[i]]
+  }
+  return a
+}
+
+async function rawText(repo: string, sha: string, path: string, cap = 60000): Promise<string> {
+  const res = await fetch(`https://raw.githubusercontent.com/${repo}/${sha}/${path}`)
+  if (!res.ok) throw new Error(`raw ${res.status}`)
+  return (await res.text()).slice(0, cap)
+}
+
+export async function importRepo(url: string, maxFiles = 20, maxSnippets = 40): Promise<Snippet[]> {
+  const m = /github\.com\/([^/\s]+)\/([^/#?\s]+)/.exec(url)
+  if (!m) throw new Error('Paste a github.com/owner/repo URL')
+  const repo = `${m[1]}/${m[2].replace(/\.git$/, '')}`
+
+  // 1. license gate + default branch (one call)
+  const meta = (await (await gh(`/repos/${repo}`)).json()) as RepoMeta
+  const spdx = meta.license?.spdx_id ?? 'none'
+  if (!ALLOW.includes(spdx)) throw new Error(`License "${spdx}" is not on the permissive allowlist (MIT, Apache-2.0, BSD, ISC, 0BSD, Unlicense).`)
+
+  // 2. pin a commit, then list files. api.github.com and raw.githubusercontent.com are CORS-open;
+  //    the tarball host (codeload) is not, so the browser can't use it.
+  const sha = (await (await gh(`/repos/${repo}/commits/${meta.default_branch}`, 'application/vnd.github.sha')).text()).trim()
+  const tree = (await (await gh(`/repos/${repo}/git/trees/${sha}?recursive=1`)).json()) as { tree: TreeEntry[] }
+  const blobs = tree.tree.filter((e) => e.type === 'blob')
+
+  // 3. attribution artifacts (MIT/Apache require preserving them)
+  const licenseFile = blobs.find((e) => /^(LICENSE|LICENCE|COPYING)(\.\w+)?$/i.test(e.path))
+  const noticeFile = blobs.find((e) => /^NOTICE(\.\w+)?$/i.test(e.path))
+  const licenseText = licenseFile ? await rawText(repo, sha, licenseFile.path, 4096).catch(() => '') : ''
+  const noticeText = noticeFile ? await rawText(repo, sha, noticeFile.path, 4096).catch(() => '') : ''
+  const copyright = licenseText.split('\n').find((l) => /copyright/i.test(l))?.trim()
+
+  // 4. random candidate files, fetched individually (no whole-repo download)
+  const candidates = shuffle(blobs.filter((e) => langOf(e.path) && !SKIP.test(e.path) && (e.size ?? 0) < 60000)).slice(0, maxFiles)
+  if (!candidates.length) throw new Error('No supported source files found in this repo.')
+
+  const out: Snippet[] = []
+  const settled = await Promise.allSettled(candidates.map((c) => rawText(repo, sha, c.path)))
+  for (let i = 0; i < candidates.length && out.length < maxSnippets; i++) {
+    const r = settled[i]
+    const lang = langOf(candidates[i].path)
+    if (r.status !== 'fulfilled' || !lang) continue
+    const source: Source = { repo, sha: sha.slice(0, 7), path: candidates[i].path, license: spdx, copyright, notice: noticeText.slice(0, 600) || undefined }
+    out.push(...(await extract(r.value, lang, source, 3)))
+  }
+  if (!out.length) throw new Error('No snippets passed the quality filter in this repo.')
+  return out.slice(0, maxSnippets)
+}
+</file>
+
+<file path="src/recall/cloze.ts">
+import { withTree } from '../ingest/extract'
+import type { Lang } from '../snippets'
+
+const OPERATORS = /^(\?\?=?|=>|->|===?|!==?|<=|>=|&&|\|\||\+=|-=|\*\*|\+\+|--|\+|-|\*|\/|%|<|>|&|\.\.\.|:=)$/
+const SENTINELS = new Set(['true', 'false', 'null', 'undefined', 'none'])
+const WORDLIKE = /[A-Za-z0-9_]/
+
+function rng(seed: string): () => number {
+  let h = 2166136261
+  for (const c of seed) h = Math.imul(h ^ c.charCodeAt(0), 16777619)
+  return () => {
+    h += 0x6d2b79f5
+    let t = Math.imul(h ^ (h >>> 15), 1 | h)
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+export interface ClozeResult {
+  /** [start, end) in UTF-16 code units, exactly what tree-sitter reports and what JS strings index by. */
+  masks: [number, number][]
+  ratio: number
+}
+
+/**
+ * Masks load-bearing tokens (keywords, operators, called functions/methods, semantic sentinels).
+ * Arbitrary numeric/string literals are never masked: they can't be inferred from context.
+ * Difficulty ramps with repetitions: ~20% on the first review up to 35% from the third.
+ */
+export async function cloze(code: string, lang: Lang, seed: string, reps = 0): Promise<ClozeResult> {
+  const text = code.replace(/\r\n?/g, '\n')
+  const target = Math.min(0.35, 0.2 + 0.075 * reps)
+
+  return withTree(text, lang, (root) => {
+    let total = 0
+    const candidates: [number, number][] = []
+
+    const walk = (n: Parser_Node): void => {
+      if (n.type === 'comment') return
+      if (n.childCount > 0) {
+        for (const child of n.children) walk(child)
+        return
+      }
+      if (!n.text.trim()) return
+      if (WORDLIKE.test(n.text) || OPERATORS.test(n.type)) total++
+
+      const parent = n.parent
+      const keyword = !n.isNamed() && (/^[a-z]+$/.test(n.type) || OPERATORS.test(n.type))
+      const method =
+        (n.type === 'property_identifier' && parent?.type === 'member_expression') ||
+        (n.type === 'identifier' && parent?.type === 'attribute' && parent.lastNamedChild?.startIndex === n.startIndex && parent.parent?.type === 'call')
+      const callee =
+        n.type === 'identifier' && (parent?.type === 'call' || parent?.type === 'call_expression') && parent.firstNamedChild?.startIndex === n.startIndex
+      if (keyword || method || callee || SENTINELS.has(n.type)) candidates.push([n.startIndex, n.endIndex])
+    }
+    walk(root)
+
+    const r = rng(seed)
+    const pool = [...candidates]
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1))
+      ;[pool[i], pool[j]] = [pool[j], pool[i]]
+    }
+    const k = Math.min(pool.length, Math.max(1, Math.round(total * target)))
+    return { masks: pool.slice(0, k).sort((a, b) => a[0] - b[0]), ratio: total ? k / total : 0 }
+  })
+}
+
+type Parser_Node = import('web-tree-sitter').SyntaxNode
+</file>
+
+<file path="src/recall/db.ts">
+import type { Card } from 'ts-fsrs'
+import type { Snippet } from '../snippets'
+
+export interface Item {
+  id: string
+  snippet: Snippet
+  card: Card | null
+  baseline?: number
+}
+
+export interface LogEntry {
+  id: string
+  rating: number
+  at: number
+  override?: boolean
+  [key: string]: unknown
+}
+
+// One cached connection; opening per call leaks handles.
+let dbPromise: Promise<IDBDatabase> | null = null
+
+function db(): Promise<IDBDatabase> {
+  dbPromise ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open('fluency', 1)
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore('items', { keyPath: 'id' })
+      req.result.createObjectStore('revlog', { autoIncrement: true })
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => {
+      dbPromise = null
+      reject(req.error)
+    }
+  })
+  return dbPromise
+}
+
+async function run<T>(store: string, mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const database = await db()
+  return new Promise<T>((resolve, reject) => {
+    const req = fn(database.transaction(store, mode).objectStore(store))
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+export const allItems = (): Promise<Item[]> => run<Item[]>('items', 'readonly', (s) => s.getAll())
+export const allLogs = (): Promise<LogEntry[]> => run<LogEntry[]>('revlog', 'readonly', (s) => s.getAll())
+export const putItem = (item: Item): Promise<IDBValidKey> => run('items', 'readwrite', (s) => s.put(item))
+export const addLog = (entry: LogEntry): Promise<IDBValidKey> => run('revlog', 'readwrite', (s) => s.add(entry)) // append-only, for future FSRS fitting
+
+export async function putItems(items: Item[]): Promise<void> {
+  if (!items.length) return
+  const database = await db()
+  await new Promise<void>((resolve, reject) => {
+    const tx = database.transaction('items', 'readwrite')
+    for (const item of items) tx.objectStore('items').put(item)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+export const deleteItem = (id: string): Promise<undefined> => run('items', 'readwrite', (st) => st.delete(id))
+
+export async function exportAll(): Promise<{ items: Item[]; logs: LogEntry[] }> {
+  return { items: await allItems(), logs: await allLogs() }
+}
+
+/** Replaces local progress with a snapshot (dates arrive as strings over JSON and are revived). */
+export async function importAll(items: Item[], logs: LogEntry[]): Promise<void> {
+  const database = await db()
+  await new Promise<void>((resolve, reject) => {
+    const tx = database.transaction(['items', 'revlog'], 'readwrite')
+    tx.objectStore('items').clear()
+    tx.objectStore('revlog').clear()
+    for (const item of items) {
+      const card = item.card && {
+        ...item.card,
+        due: new Date(item.card.due),
+        last_review: item.card.last_review ? new Date(item.card.last_review) : undefined,
+      }
+      tx.objectStore('items').put({ ...item, card })
+    }
+    for (const log of logs) tx.objectStore('revlog').add(log)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  })
+}
+</file>
+
+<file path="src/recall/srs.ts">
+import { createEmptyCard, fsrs, generatorParameters, Rating, type Card, type Grade } from 'ts-fsrs'
+import type { Stats } from '../TypingEngine'
+
+const scheduler = fsrs(generatorParameters({ request_retention: 0.9, enable_fuzz: true }))
+
+export const GRADES: Grade[] = [Rating.Again, Rating.Hard, Rating.Good, Rating.Easy]
+export const LABEL: Record<Grade, string> = {
+  [Rating.Again]: 'Again',
+  [Rating.Hard]: 'Hard',
+  [Rating.Good]: 'Good',
+  [Rating.Easy]: 'Easy',
+}
+
+// Implicit grading. Thresholds are heuristic defaults from the report; recalibrate on real reviews.
+export function grade(s: Stats, baselineMsPerChar?: number): Grade {
+  const accuracy = s.correct / Math.max(1, s.correct + s.wrong + s.hints) // hints count against you
+  const ratio = baselineMsPerChar ? s.msPerChar / baselineMsPerChar : 1
+  if (s.hints > 2 || accuracy < 0.85) return Rating.Again
+  if (accuracy < 0.95 || s.hints > 0 || ratio > 2.5) return Rating.Hard
+  if (accuracy === 1 && ratio < 1.2) return Rating.Easy
+  return Rating.Good
+}
+
+export function review(card: Card | null, rating: Grade, now = new Date()) {
+  const result = scheduler.next(card ?? createEmptyCard(now), now, rating)
+  return { card: result.card, log: result.log }
+}
+</file>
+
+<file path="src/sandbox/js.ts">
+import { getQuickJS, shouldInterruptAfterDeadline } from 'quickjs-emscripten'
+
+export interface RunResult {
+  ok: boolean
+  output: string
+  error?: string
+}
+
+/** Runs JS in QuickJS compiled to WASM: no DOM, no network, hard CPU deadline, memory cap. */
+export async function runJs(code: string, timeoutMs = 1500): Promise<RunResult> {
+  const QuickJS = await getQuickJS()
+  const runtime = QuickJS.newRuntime()
+  runtime.setMemoryLimit(32 * 1024 * 1024)
+  runtime.setMaxStackSize(512 * 1024)
+  runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + timeoutMs))
+  const vm = runtime.newContext()
+  const lines: string[] = []
+  try {
+    const log = vm.newFunction('log', (...args) => {
+      lines.push(
+        args
+          .map((a) => {
+            const v = vm.dump(a)
+            return typeof v === 'string' ? v : JSON.stringify(v)
+          })
+          .join(' '),
+      )
+    })
+    const consoleObj = vm.newObject()
+    vm.setProp(consoleObj, 'log', log)
+    vm.setProp(vm.global, 'console', consoleObj)
+    log.dispose()
+    consoleObj.dispose()
+
+    const result = vm.evalCode(code, 'snippet.js')
+    if (result.error) {
+      const err = vm.dump(result.error)
+      result.error.dispose()
+      const message = typeof err === 'object' && err ? `${err.name}: ${err.message}` : String(err)
+      return { ok: false, output: lines.join('\n'), error: /interrupted/i.test(message) ? 'Timed out (possible infinite loop)' : message }
+    }
+    result.value.dispose()
+    return { ok: true, output: lines.join('\n') }
+  } finally {
+    vm.dispose()
+    runtime.dispose()
+  }
+}
+</file>
+
+<file path="src/sandbox/python.ts">
+import type { RunResult } from './js'
+
+type WorkerMsg =
+  | { type: 'ready' }
+  | { type: 'fatal'; error: string }
+  | { type: 'result'; id: number; ok: boolean; output: string; error?: string }
+
+interface Pending {
+  resolve: (r: RunResult) => void
+  timer: number
+}
+
+let worker: Worker | null = null
+let ready: Promise<void> | null = null
+let seq = 0
+const pending = new Map<number, Pending>()
+
+function reset(): void {
+  worker?.terminate()
+  worker = null
+  ready = null
+  for (const p of pending.values()) {
+    window.clearTimeout(p.timer)
+    p.resolve({ ok: false, output: '', error: 'Execution cancelled' })
+  }
+  pending.clear()
+}
+
+function spawn(): Promise<void> {
+  const w = new Worker(`${import.meta.env.BASE_URL}py-worker.js`)
+  worker = w
+  ready = new Promise<void>((resolve, reject) => {
+    const loadTimer = window.setTimeout(() => {
+      reset()
+      reject(new Error('The Python runtime took too long to load'))
+    }, 90_000)
+    w.onmessage = (e: MessageEvent<WorkerMsg>) => {
+      const m = e.data
+      if (m.type === 'ready') {
+        window.clearTimeout(loadTimer)
+        resolve()
+      } else if (m.type === 'fatal') {
+        window.clearTimeout(loadTimer)
+        reset()
+        reject(new Error(m.error))
+      } else {
+        const p = pending.get(m.id)
+        if (p) {
+          window.clearTimeout(p.timer)
+          pending.delete(m.id)
+          p.resolve({ ok: m.ok, output: m.output, error: m.error })
+        }
+      }
+    }
+    w.onerror = (e) => {
+      window.clearTimeout(loadTimer)
+      reset()
+      reject(new Error(e.message || 'Python worker failed to start'))
+    }
+  })
+  return ready
+}
+
+/** Start loading Pyodide in the background (call while the learner is on Stage 1/2). */
+export function warmPython(): void {
+  if (!worker) void spawn().catch(() => undefined)
+}
+
+export async function runPython(code: string, timeoutMs = 4000): Promise<RunResult> {
+  await (ready ?? spawn())
+  const w = worker
+  if (!w) return { ok: false, output: '', error: 'Python runtime unavailable' }
+  const id = ++seq
+  return new Promise<RunResult>((resolve) => {
+    const timer = window.setTimeout(() => {
+      pending.delete(id)
+      reset() // the only way to stop a runaway loop: kill the worker; the next run cold-starts a new one
+      resolve({ ok: false, output: '', error: `Timed out after ${timeoutMs / 1000}s (possible infinite loop)` })
+    }, timeoutMs)
+    pending.set(id, { resolve, timer })
+    w.postMessage({ id, code })
+  })
+}
+</file>
+
+<file path="src/sandbox/run.ts">
+import type { Snippet } from '../snippets'
+import { runJs, type RunResult } from './js'
+import { runPython } from './python'
+
+export type { RunResult }
+
+export const supportsStage3 = (s: Snippet): boolean => Boolean(s.stage3) && (s.lang === 'javascript' || s.lang === 'python')
+
+/** Only curated harnesses are ever executed; imported repo code is never run. */
+export function runStage3(s: Snippet): Promise<RunResult> {
+  const program = `${s.code}\n${s.stage3?.harness ?? ''}`
+  return s.lang === 'python' ? runPython(program) : runJs(program)
+}
+
+export const normalizeOutput = (s: string): string => s.replace(/\s+/g, '')
+</file>
+
+<file path="src/stages/Predict.tsx">
+import { useState } from 'react'
+import type { Snippet } from '../snippets'
+import { normalizeOutput, runStage3 } from '../sandbox/run'
+
+export type Outcome = 'correct' | 'wrong' | 'skipped'
+
+type View = { kind: 'input' } | { kind: 'running' } | { kind: 'shown'; expected: string; correct: boolean } | { kind: 'error'; message: string }
+
+export function Predict({ snippet, onDone }: { snippet: Snippet; onDone: (o: Outcome) => void }) {
+  const [guess, setGuess] = useState('')
+  const [view, setView] = useState<View>({ kind: 'input' })
+
+  async function check(): Promise<void> {
+    setView({ kind: 'running' })
+    try {
+      const r = await runStage3(snippet)
+      if (!r.ok) setView({ kind: 'error', message: r.error ?? 'The program failed to run' })
+      else setView({ kind: 'shown', expected: r.output, correct: normalizeOutput(guess) === normalizeOutput(r.output) })
+    } catch (e) {
+      setView({ kind: 'error', message: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
+  return (
+    <div className="card stack">
+      <div className="muted small">Stage 3 · predict the output — {snippet.title}</div>
+      <pre className="code">{snippet.code}</pre>
+      <div className="muted small">Then this runs:</div>
+      <pre className="code harness">{snippet.stage3?.harness}</pre>
+      {(view.kind === 'input' || view.kind === 'running') && (
+        <>
+          <textarea className="input mono" rows={2} placeholder="What does it print?" value={guess} onChange={(e) => setGuess(e.target.value)} autoFocus />
+          <div className="row">
+            <button className="btn primary" disabled={!guess.trim() || view.kind === 'running'} onClick={() => void check()}>
+              {view.kind === 'running' ? 'Running in sandbox…' : 'Run & compare'}
+            </button>
+            <button className="btn ghost" onClick={() => onDone('skipped')}>Skip</button>
+          </div>
+        </>
+      )}
+      {view.kind === 'shown' && (
+        <>
+          <div className={view.correct ? 'banner good' : 'banner bad'}>{view.correct ? 'Correct' : 'Not quite'}</div>
+          <div className="small muted">Actual output</div>
+          <pre className="code">{view.expected}</pre>
+          <button className="btn primary" autoFocus onClick={() => onDone(view.correct ? 'correct' : 'wrong')}>Continue</button>
+        </>
+      )}
+      {view.kind === 'error' && (
+        <>
+          <div className="banner warn">Couldn’t run this one: {view.message}</div>
+          <button className="btn primary" onClick={() => onDone('skipped')}>Continue without penalty</button>
+        </>
+      )}
+    </div>
+  )
+}
+</file>
+
+<file path="src/views/Library.tsx">
+import { useRef, useState } from 'react'
+import { LANGS, fnv1a } from '../ingest/extract'
+import type { Lang, Snippet } from '../snippets'
+import type { Item } from '../recall/db'
+
+interface Props {
+  items: Item[]
+  msg: string
+  onRepo: (url: string) => void
+  onFiles: (files: FileList | null) => void
+  onPaste: (code: string, lang: Lang, pathName: string) => void
+  onDelete: (id: string) => void
+  onPractice: () => void
+}
+
+const status = (i: Item): string => (!i.card ? 'New' : i.card.due <= new Date() ? 'Due' : `Due ${i.card.due.toLocaleDateString()}`)
+export const sourceLabel = (s: Snippet): string => (s.source?.repo ? `${s.source.repo} · ${s.source.path}` : s.source?.path ?? 'built-in')
+
+export function Library({ items, msg, onRepo, onFiles, onPaste, onDelete, onPractice }: Props) {
+  const [url, setUrl] = useState('')
+  const [paste, setPaste] = useState('')
+  const [lang, setLang] = useState<Lang>('python')
+  const file = useRef<HTMLInputElement>(null)
+  return (
+    <div className="stack">
+      <div className="card stack">
+        <h3>Add code to learn</h3>
+        <div className="row">
+          <input className="input grow" placeholder="https://github.com/owner/repo (MIT / Apache-2.0 / BSD / ISC)" value={url} onChange={(e) => setUrl(e.target.value)} />
+          <button className="btn primary" onClick={() => onRepo(url)}>Import repo</button>
+          <button className="btn" onClick={() => file.current?.click()}>Upload files</button>
+          <input ref={file} type="file" multiple hidden accept={Object.values(LANGS).flatMap((l) => l.ext).map((e) => '.' + e).join(',')} onChange={(e) => onFiles(e.target.files)} />
+        </div>
+        <details>
+          <summary className="muted small">Paste a function instead</summary>
+          <div className="row" style={{ margin: '8px 0' }}>
+            <select className="input" value={lang} onChange={(e) => setLang(e.target.value as Lang)}>
+              {Object.keys(LANGS).map((l) => <option key={l}>{l}</option>)}
+            </select>
+            <button className="btn" onClick={() => onPaste(paste, lang, `pasted-${fnv1a(paste)}.${LANGS[lang].ext[0]}`)}>Extract</button>
+          </div>
+          <textarea className="input mono" rows={6} value={paste} onChange={(e) => setPaste(e.target.value)} />
+        </details>
+        {msg && <div className="small muted">{msg} <button className="link" onClick={onPractice}>Start practicing →</button></div>}
+      </div>
+      <div className="card">
+        <h3>Library · {items.length} snippets</h3>
+        <table className="table">
+          <tbody>
+            {items.map((i) => (
+              <tr key={i.id}>
+                <td><div>{i.snippet.title}</div><div className="muted small">{sourceLabel(i.snippet)} · {i.snippet.source?.license ?? 'built-in'}</div></td>
+                <td><span className="chip">{i.snippet.lang}</span>{i.snippet.stage3 && <span className="chip">output</span>}</td>
+                <td className="muted small">{status(i)}</td>
+                <td><button className="link" onClick={() => onDelete(i.id)}>Remove</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+</file>
+
+<file path="src/views/Stats.tsx">
+import type { Item, LogEntry } from '../recall/db'
+
+const day = (at: number): string => new Date(at).toDateString()
+
+export function Stats({ items, logs }: { items: Item[]; logs: LogEntry[] }) {
+  const now = new Date()
+  const started = items.filter((i) => i.card)
+  const due = started.filter((i) => i.card && i.card.due <= now).length
+  const reviews = logs.filter((l) => !l.override)
+  const days = Array.from({ length: 7 }, (_, k) => {
+    const d = new Date(Date.now() - (6 - k) * 86_400_000)
+    const rows = reviews.filter((l) => day(l.at) === d.toDateString())
+    const good = rows.reduce((n, l) => n + Number(l.correct ?? 0), 0)
+    const all = rows.reduce((n, l) => n + Number(l.correct ?? 0) + Number(l.wrong ?? 0) + Number(l.hints ?? 0), 0)
+    return { label: d.toLocaleDateString(undefined, { weekday: 'short' }), count: rows.length, acc: all ? Math.round((100 * good) / all) : null }
+  })
+  const max = Math.max(1, ...days.map((d) => d.count))
+  const week = days.reduce((n, d) => n + d.count, 0)
+  const weekAcc = reviews.filter((l) => Date.now() - l.at < 7 * 86_400_000)
+  const good = weekAcc.reduce((n, l) => n + Number(l.correct ?? 0), 0)
+  const all = weekAcc.reduce((n, l) => n + Number(l.correct ?? 0) + Number(l.wrong ?? 0) + Number(l.hints ?? 0), 0)
+  return (
+    <div className="stack">
+      <div className="grid4">
+        <div className="card stat"><b>{items.length}</b><span>snippets</span></div>
+        <div className="card stat"><b>{started.length}</b><span>learning</span></div>
+        <div className="card stat"><b>{due}</b><span>due now</span></div>
+        <div className="card stat"><b>{all ? Math.round((100 * good) / all) : '—'}{all ? '%' : ''}</b><span>recall accuracy, 7 days</span></div>
+      </div>
+      <div className="card">
+        <h3>Reviews, last 7 days · {week}</h3>
+        <div className="bars">
+          {days.map((d) => (
+            <div key={d.label} className="bar">
+              <div className="fill" style={{ height: `${(d.count / max) * 100}%` }} title={d.acc === null ? 'no reviews' : `${d.acc}% accuracy`} />
+              <span className="muted small">{d.label}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+</file>
+
+<file path="src/views/Sync.tsx">
+import { useState } from 'react'
+
+interface Props {
+  backendUp: boolean
+  githubToken: boolean
+  code: string
+  onCode: (c: string) => void
+  onPush: () => Promise<string>
+  onPull: () => Promise<string>
+}
+
+export function Sync({ backendUp, githubToken, code, onCode, onPush, onPull }: Props) {
+  const [msg, setMsg] = useState('')
+  const act = (f: () => Promise<string>) => () => {
+    setMsg('Working…')
+    f().then(setMsg).catch((e: unknown) => setMsg('⚠ ' + (e instanceof Error ? e.message : String(e))))
+  }
+  return (
+    <div className="stack">
+      <div className="card stack">
+        <h3>Backend</h3>
+        <div className="row"><span className={backendUp ? 'dot good' : 'dot bad'} /> {backendUp ? 'Connected' : 'Not running — start it with npm run dev'}</div>
+        <div className="row"><span className={githubToken ? 'dot good' : 'dot warn'} /> {githubToken ? 'GitHub token set (5000 imports/hour)' : 'No GITHUB_TOKEN (60 GitHub requests/hour)'}</div>
+      </div>
+      <div className="card stack">
+        <h3>Sync between devices</h3>
+        <p className="muted small">Your sync code is a private key to your progress snapshot on this server. Anyone with the code can read it, so don’t share it. Push replaces the server copy; pull replaces this device’s progress.</p>
+        <input className="input mono" value={code} onChange={(e) => onCode(e.target.value.trim().toLowerCase())} />
+        <div className="row">
+          <button className="btn primary" disabled={!backendUp} onClick={act(onPush)}>Push this device</button>
+          <button className="btn" disabled={!backendUp} onClick={() => window.confirm('Replace progress on this device with the server copy?') && act(onPull)()}>Pull to this device</button>
+        </div>
+        {msg && <div className="small muted">{msg}</div>}
+      </div>
+    </div>
+  )
+}
+</file>
+
+<file path="src/api.ts">
+import type { Item, LogEntry } from './recall/db'
+
+export interface Snapshot {
+  items: Item[]
+  logs: LogEntry[]
+}
+
+let backend: Promise<{ up: boolean; githubToken: boolean }> | null = null
+
+/** Detects the embedded backend once. Under plain `vite` (no server) /api returns HTML, so we check for JSON. */
+export function backendStatus(): Promise<{ up: boolean; githubToken: boolean }> {
+  backend ??= fetch('/api/health')
+    .then(async (r) => {
+      if (!r.ok || !r.headers.get('content-type')?.includes('json')) return { up: false, githubToken: false }
+      const j = (await r.json()) as { githubToken?: boolean }
+      return { up: true, githubToken: Boolean(j.githubToken) }
+    })
+    .catch(() => ({ up: false, githubToken: false }))
+  return backend
+}
+
+export async function pushSnapshot(code: string, snap: Snapshot): Promise<void> {
+  const res = await fetch(`/api/sync/${code}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(snap) })
+  if (!res.ok) throw new Error(`Sync upload failed (${res.status})`)
+}
+
+export async function pullSnapshot(code: string): Promise<Snapshot> {
+  const res = await fetch(`/api/sync/${code}`)
+  if (res.status === 404) throw new Error('No snapshot exists for this sync code yet. Push from your other device first.')
+  if (!res.ok) throw new Error(`Sync download failed (${res.status})`)
+  return (await res.json()) as Snapshot
+}
+</file>
+
+<file path="src/App.tsx">
+import { useEffect, useRef, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import { Rating, type Card, type Grade } from "ts-fsrs";
+import { SNIPPETS, type Lang, type Snippet } from "./snippets";
+import { TypingEngine, type Stats as RunStats } from "./TypingEngine";
+import { extract, langOf } from "./ingest/extract";
+import { importRepo } from "./ingest/github";
+import { cloze } from "./recall/cloze";
+import {
+  addLog,
+  allItems,
+  allLogs,
+  deleteItem,
+  exportAll,
+  importAll,
+  putItem,
+  putItems,
+  type Item,
+  type LogEntry,
+} from "./recall/db";
+import { GRADES, LABEL, grade, review } from "./recall/srs";
+import { backendStatus, pullSnapshot, pushSnapshot } from "./api";
+import {
+  downloadCloudSnapshot,
+  mergeSnapshots,
+  onAuthChange,
+  uploadCloudSnapshot,
+} from "./lib/supabase";
+import { supportsStage3 } from "./sandbox/run";
+import { warmPython } from "./sandbox/python";
+import { Predict, type Outcome } from "./stages/Predict";
+import { Account } from "./views/Account";
+import { Library, sourceLabel } from "./views/Library";
+import { Stats } from "./views/Stats";
+import { Sync } from "./views/Sync";
+
+const NEW_PER_DAY = 5;
+const AGAIN_GAP = 4; // a lapsed card returns after three other cards
+
+type Tab = "practice" | "library" | "stats" | "sync";
+type Phase = "load" | "type" | "cloze" | "predict" | "result" | "idle";
+
+interface Pending {
+  rating: Grade;
+  stats: RunStats;
+}
+interface Result {
+  rating: Grade;
+  prevCard: Card | null;
+  due: Date;
+  stats: RunStats;
+  prediction?: Outcome;
+}
+
+const EMPTY_STATS: RunStats = {
+  ms: 0,
+  typed: 0,
+  correct: 0,
+  wrong: 0,
+  hints: 0,
+  msPerChar: 0,
+  typoCost: 0,
+  symbols: {},
+};
+const sameDay = (at: number): boolean =>
+  new Date(at).toDateString() === new Date().toDateString();
+const errText = (e: unknown): string =>
+  e instanceof Error ? e.message : String(e);
+
+/** Never put two cards from the same file (or, when possible, language) back to back. */
+function interleave(ids: string[], items: Map<string, Item>): string[] {
+  const out: string[] = [];
+  const left = [...ids];
+  const key = (id: string) => {
+    const s = items.get(id)?.snippet;
+    return { lang: s?.lang ?? "", path: s?.source?.path ?? s?.id ?? "" };
+  };
+  while (left.length) {
+    const prev = out.length ? key(out[out.length - 1]) : null;
+    let k = left.findIndex(
+      (id) =>
+        !prev || (key(id).path !== prev.path && key(id).lang !== prev.lang),
+    );
+    if (k < 0) k = left.findIndex((id) => !prev || key(id).path !== prev.path);
+    out.push(left.splice(Math.max(0, k), 1)[0]);
+  }
+  return out;
+}
+
+function buildQueue(
+  items: Map<string, Item>,
+  introducedToday: number,
+  prefer: string[] = [],
+): string[] {
+  const now = new Date();
+  const all = [...items.values()];
+  const due = all.filter((i) => i.card && i.card.due <= now).map((i) => i.id);
+  const fresh = [...new Set([...prefer, ...all.map((i) => i.id)])]
+    .filter((id) => !items.get(id)?.card)
+    .slice(0, Math.max(0, NEW_PER_DAY - introducedToday));
+  return interleave([...due, ...fresh], items);
+}
+
+export function App() {
+  const [tab, setTab] = useState<Tab>("practice");
+  const [items, setItems] = useState > new Map();
+  const itemsRef = useRef(items);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [queue, setQueue] = useState<string[]>([]);
+  const [pos, setPos] = useState(0);
+  const posRef = useRef(0);
+  const [phase, setPhase] = useState<Phase>("load");
+  const [masks, setMasks] = useState<[number, number][]>([]);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [result, setResult] = useState<Result | null>(null);
+  const [introduced, setIntroduced] = useState<Set<string>>(new Set());
+  const [msg, setMsg] = useState("");
+  const [backend, setBackend] = useState({ up: false, githubToken: false });
+  const [syncCode, setSyncCode] = useState<string>(() => {
+    const saved = localStorage.getItem("fluency.sync");
+    if (saved) return saved;
+    const fresh = crypto.randomUUID().replace(/-/g, "");
+    localStorage.setItem("fluency.sync", fresh);
+    return fresh;
+  });
+  const [session, setSession] = useState<Session | null>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const [cloudMsg, setCloudMsg] = useState("");
+
+  const current = items.get(queue[pos]);
+  const snippet = current?.snippet;
+
+  // ---------- cloud sync helpers ----------
+  function autoUpload(): void {
+    const uid = sessionRef.current?.user.id;
+    if (uid) void exportAll().then((snap) => uploadCloudSnapshot(uid, snap));
+  }
+
+  async function syncCloud(userId: string): Promise<void> {
+    setCloudMsg("Syncing with cloud…");
+    try {
+      const local = await exportAll();
+      const remote = await downloadCloudSnapshot(userId);
+      if (remote) {
+        const merged = mergeSnapshots(local, remote);
+        await importAll(merged.items, merged.logs);
+        await uploadCloudSnapshot(userId, merged);
+        await loadAll();
+        setCloudMsg(
+          `Synced ${merged.items.length} snippets and ${merged.logs.length} reviews.`,
+        );
+      } else {
+        await uploadCloudSnapshot(userId, local);
+        setCloudMsg(
+          `Backed up ${local.items.length} snippets and ${local.logs.length} reviews.`,
+        );
+      }
+    } catch (e) {
+      setCloudMsg("⚠ Cloud sync failed: " + errText(e));
+    }
+  }
+
+  // ---------- persistence helpers ----------
+  async function commit(item: Item): Promise<void> {
+    itemsRef.current = new Map(itemsRef.current).set(item.id, item); // immutable update
+    setItems(itemsRef.current);
+    await putItem(item);
+  }
+
+  async function loadAll(): Promise<void> {
+    const loaded = new Map(
+      (await allItems()).map((i): [string, Item] => [i.id, i]),
+    );
+    const seeds = SNIPPETS.filter((s) => !loaded.has(s.id)).map(
+      (s): Item => ({ id: s.id, snippet: s, card: null }),
+    );
+    await putItems(seeds);
+    seeds.forEach((i) => loaded.set(i.id, i));
+    const logList = await allLogs();
+    const firstSeen = new Map<string, number>();
+    for (const l of logList)
+      if (!l.override)
+        firstSeen.set(l.id, Math.min(firstSeen.get(l.id) ?? Infinity, l.at));
+    const today = new Set(
+      [...firstSeen].filter(([, at]) => sameDay(at)).map(([id]) => id),
+    );
+    itemsRef.current = loaded;
+    setItems(loaded);
+    setLogs(logList);
+    setIntroduced(today);
+    begin(buildQueue(loaded, today.size), 0);
+  }
+
+  useEffect(() => {
+    void loadAll();
+    void backendStatus().then(setBackend);
+    return onAuthChange((s) => {
+      const prevId = sessionRef.current?.user.id;
+      sessionRef.current = s;
+      setSession(s);
+      if (s && s.user.id !== prevId) void syncCloud(s.user.id);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (snippet && snippet.lang === "python" && supportsStage3(snippet))
+      warmPython(); // load Pyodide while the learner types
+  }, [snippet]);
+
+  // ---------- session flow: Stage 1 type -> Stage 2 recall -> Stage 3 predict -> grade ----------
+  function begin(q: string[], p: number): void {
+    setQueue(q);
+    setPos(p);
+    posRef.current = p;
+    setResult(null);
+    setPending(null);
+    const item = itemsRef.current.get(q[p]);
+    if (!item) {
+      setPhase("idle");
+      return;
+    }
+    if (item.card) void prepare(item);
+    else setPhase("type");
+  }
+
+  async function prepare(item: Item): Promise<void> {
+    const reps = item.card?.reps ?? 0;
+    const c = await cloze(
+      item.snippet.code,
+      item.snippet.lang,
+      `${item.id}:${reps}`,
+      reps,
+    );
+    if (c.masks.length === 0) {
+      await afterRecall(item, Rating.Good, EMPTY_STATS); // nothing maskable: don't hang or punish
+      return;
+    }
+    setMasks(c.masks);
+    setPhase("cloze");
+  }
+
+  async function afterRecall(
+    item: Item,
+    rating: Grade,
+    stats: RunStats,
+  ): Promise<void> {
+    if (supportsStage3(item.snippet)) {
+      setPending({ rating, stats });
+      setPhase("predict");
+    } else {
+      await finishReview(item, rating, stats, item.card);
+    }
+  }
+
+  async function finishReview(
+    item: Item,
+    rating: Grade,
+    stats: RunStats,
+    prevCard: Card | null,
+    override = false,
+    prediction?: Outcome,
+  ): Promise<void> {
+    const out = review(prevCard, rating);
+    await commit({ ...item, card: out.card });
+    const entry: LogEntry = {
+      id: item.id,
+      rating,
+      at: Date.now(),
+      override,
+      prediction,
+      ms: stats.ms,
+      hints: stats.hints,
+      correct: stats.correct,
+      wrong: stats.wrong,
+      typoCost: stats.typoCost,
+      state: out.log.state,
+    };
+    await addLog(entry);
+    setLogs((l) => [...l, entry]);
+    if (!prevCard && !override)
+      setIntroduced((prev) => new Set(prev).add(item.id));
+    setResult({ rating, prevCard, due: out.card.due, stats, prediction });
+    setPhase("result");
+    autoUpload();
+    if (!override && rating === Rating.Again) {
+      setQueue((q) => {
+        const copy = [...q];
+        copy.splice(
+          Math.min(copy.length, posRef.current + AGAIN_GAP),
+          0,
+          item.id,
+        ); // enforced delay, same session
+        return copy;
+      });
+    }
+  }
+
+  async function doneType(stats: RunStats): Promise<void> {
+    if (!current) return;
+    const next = { ...current, baseline: stats.msPerChar };
+    await commit(next);
+    await prepare(next);
+  }
+
+  async function doneCloze(stats: RunStats): Promise<void> {
+    if (current)
+      await afterRecall(current, grade(stats, current.baseline), stats);
+  }
+
+  function donePredict(outcome: Outcome): void {
+    if (!current || !pending) return;
+    const final = (
+      outcome === "wrong"
+        ? Math.min(pending.rating, Rating.Hard)
+        : pending.rating
+    ) as Grade; // a wrong prediction caps the grade at Hard
+    void finishReview(
+      current,
+      final,
+      pending.stats,
+      current.card,
+      false,
+      outcome,
+    );
+  }
+
+  async function overrideGrade(r: Grade): Promise<void> {
+    if (!current || !result) return;
+    const wasAgain = result.rating === Rating.Again;
+    await finishReview(
+      current,
+      r,
+      result.stats,
+      result.prevCard,
+      true,
+      result.prediction,
+    );
+    setQueue((q) => {
+      const copy = [...q];
+      const at = copy.indexOf(current.id, posRef.current + 1);
+      if (wasAgain && r !== Rating.Again && at >= 0) copy.splice(at, 1);
+      if (!wasAgain && r === Rating.Again)
+        copy.splice(
+          Math.min(copy.length, posRef.current + AGAIN_GAP),
+          0,
+          current.id,
+        );
+      return copy;
+    });
+  }
+
+  // ---------- library ----------
+  async function ingest(
+    load: () => Promise<Snippet[]>,
+    label: string,
+  ): Promise<void> {
+    setMsg(`${label}…`);
+    try {
+      const snippets = await load();
+      if (!snippets.length)
+        throw new Error("No snippets passed the quality filter");
+      const fresh = snippets
+        .filter((s) => !itemsRef.current.has(s.id))
+        .map((s): Item => ({ id: s.id, snippet: s, card: null }));
+      await putItems(fresh);
+      const merged = new Map(itemsRef.current);
+      fresh.forEach((i) => merged.set(i.id, i));
+      itemsRef.current = merged;
+      setItems(merged);
+      const q = buildQueue(
+        merged,
+        introduced.size,
+        snippets.map((s) => s.id),
+      );
+      setMsg(
+        `Added ${fresh.length} new snippets (${snippets.length} found)${q.length === 0 ? ". Daily new-card limit reached, so they unlock tomorrow." : "."}`,
+      );
+      begin(q, 0);
+      autoUpload();
+    } catch (e) {
+      setMsg("⚠ " + errText(e));
+    }
+  }
+
+  function onFiles(files: FileList | null): void {
+    void ingest(async () => {
+      const out: Snippet[] = [];
+      for (const f of Array.from(files ?? [])) {
+        const lang = langOf(f.name);
+        if (lang)
+          out.push(
+            ...(await extract(
+              await f.text(),
+              lang,
+              { path: f.name, license: "local (private)" },
+              6,
+            )),
+          );
+      }
+      return out;
+    }, "Extracting");
+  }
+
+  async function remove(id: string): Promise<void> {
+    await deleteItem(id);
+    const m = new Map(itemsRef.current);
+    m.delete(id);
+    itemsRef.current = m;
+    setItems(m);
+    begin(buildQueue(m, introduced.size), 0);
+    autoUpload();
+  }
+
+  // ---------- sync ----------
+  async function push(): Promise<string> {
+    const snap = await exportAll();
+    await pushSnapshot(syncCode, snap);
+    return `Uploaded ${snap.items.length} snippets and ${snap.logs.length} reviews.`;
+  }
+  async function pull(): Promise<string> {
+    const snap = await pullSnapshot(syncCode);
+    await importAll(snap.items, snap.logs);
+    await loadAll();
+    return `Downloaded ${snap.items.length} snippets and ${snap.logs.length} reviews.`;
+  }
+
+  // ---------- render ----------
+  const dueCount = [...items.values()].filter(
+    (i) => i.card && i.card.due <= new Date(),
+  ).length;
+  const isNew = Boolean(current && !current.card);
+  const steps: { key: Phase; label: string }[] = [
+    ...(isNew ? [{ key: "type" as Phase, label: "Type" }] : []),
+    { key: "cloze", label: "Recall" },
+    ...(snippet && supportsStage3(snippet)
+      ? [{ key: "predict" as Phase, label: "Predict" }]
+      : []),
+  ];
+  const src = snippet?.source;
+
+  return (
+    <>
+      <header className="top">
+        <div className="brand">⌨ Fluency</div>
+        <nav>
+          {(["practice", "library", "stats", "sync"] as Tab[]).map((t) => (
+            <button
+              key={t}
+              className={tab === t ? "tab active" : "tab"}
+              onClick={() => setTab(t)}
+            >
+              {t[0].toUpperCase() + t.slice(1)}
+              {t === "practice" && dueCount > 0 && (
+                <span className="badge">{dueCount}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="wrap">
+        {tab === "practice" && (
+          <div className="stack">
+            {phase !== "idle" && phase !== "load" && snippet && (
+              <div className="row between">
+                <ol className="steps">
+                  {steps.map((s) => (
+                    <li key={s.key} className={phase === s.key ? "active" : ""}>
+                      {s.label}
+                    </li>
+                  ))}
+                </ol>
+                <div className="muted small">
+                  card {pos + 1}/{queue.length} · new today {introduced.size}/
+                  {NEW_PER_DAY}
+                </div>
+              </div>
+            )}
+            {phase === "load" && <div className="card muted">Loading…</div>}
+            {phase === "type" && snippet && (
+              <TypingEngine
+                key={snippet.id + "t"}
+                snippet={snippet}
+                onDone={(s) => void doneType(s)}
+              />
+            )}
+            {phase === "cloze" && snippet && (
+              <TypingEngine
+                key={snippet.id + "c" + (current?.card?.reps ?? 0)}
+                snippet={snippet}
+                masks={masks}
+                onDone={(s) => void doneCloze(s)}
+              />
+            )}
+            {phase === "predict" && snippet && (
+              <Predict
+                key={snippet.id + "p"}
+                snippet={snippet}
+                onDone={donePredict}
+              />
+            )}
+            {phase === "result" && result && (
+              <div className="card stack">
+                <div className="row between">
+                  <h2 className={`grade g${result.rating}`}>
+                    {LABEL[result.rating]}
+                  </h2>
+                  <span className="muted small">
+                    next review {result.due.toLocaleString()}
+                  </span>
+                </div>
+                <div className="muted">
+                  {Math.round(
+                    (100 * result.stats.correct) /
+                      Math.max(
+                        1,
+                        result.stats.correct +
+                          result.stats.wrong +
+                          result.stats.hints,
+                      ),
+                  )}
+                  % recall accuracy · {result.stats.hints} hints
+                  {result.prediction &&
+                    ` · output prediction ${result.prediction}`}
+                </div>
+                <div className="row small muted">
+                  Wrong grade?
+                  {GRADES.map((g) => (
+                    <button
+                      key={g}
+                      className={
+                        g === result.rating ? "btn small selected" : "btn small"
+                      }
+                      onClick={() => void overrideGrade(g)}
+                    >
+                      {LABEL[g]}
+                    </button>
+                  ))}
+                </div>
+                <div>
+                  <button
+                    className="btn primary"
+                    autoFocus
+                    onClick={() => begin(queue, pos + 1)}
+                  >
+                    {pos + 1 < queue.length ? "Next card" : "Finish session"}
+                  </button>
+                </div>
+              </div>
+            )}
+            {phase === "idle" && (
+              <div className="card stack center">
+                <h2>All caught up</h2>
+                <p className="muted">
+                  Nothing else is due. Add more code to learn, or come back when
+                  cards are due.
+                </p>
+                <div>
+                  <button
+                    className="btn primary"
+                    onClick={() => setTab("library")}
+                  >
+                    Add code
+                  </button>
+                </div>
+              </div>
+            )}
+            {snippet && phase !== "idle" && phase !== "load" && (
+              <div className="muted small">
+                <span className="chip">{snippet.lang}</span>
+                {sourceLabel(snippet)}
+                {src && ` · ${src.license}`}
+                {src?.copyright && ` · ${src.copyright}`}
+                {src?.sha && ` · @${src.sha}`}
+                {src?.notice && (
+                  <div title={src.notice}>
+                    NOTICE: {src.notice.slice(0, 140)}…
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {tab === "library" && (
+          <Library
+            items={[...items.values()]}
+            msg={msg}
+            onRepo={(u) => void ingest(() => importRepo(u), "Fetching repo")}
+            onFiles={onFiles}
+            onPaste={(code, lang: Lang, p) =>
+              void ingest(
+                () =>
+                  extract(
+                    code,
+                    lang,
+                    { path: p, license: "local (private)" },
+                    6,
+                  ),
+                "Extracting",
+              )
+            }
+            onDelete={(id) => void remove(id)}
+            onPractice={() => setTab("practice")}
+          />
+        )}
+        {tab === "stats" && <Stats items={[...items.values()]} logs={logs} />}
+        {tab === "sync" && (
+          <div className="stack">
+            <Account
+              session={session}
+              syncMsg={cloudMsg}
+              onSyncNow={async () => {
+                if (session) await syncCloud(session.user.id);
+              }}
+            />
+            <Sync
+              backendUp={backend.up}
+              githubToken={backend.githubToken}
+              code={syncCode}
+              onCode={(c) => {
+                setSyncCode(c);
+                localStorage.setItem("fluency.sync", c);
+              }}
+              onPush={push}
+              onPull={pull}
+            />
+          </div>
+        )}
+      </main>
+    </>
+  );
+}
+</file>
+
+<file path="src/main.tsx">
+import { createRoot } from 'react-dom/client'
+import { App } from './App'
+import './styles.css'
+
+createRoot(document.getElementById('root') as HTMLElement).render(<App />)
+</file>
+
+<file path="src/snippets.ts">
+export type Lang = 'python' | 'javascript' | 'c'
+
+export interface Source {
+  repo?: string
+  sha?: string
+  path: string
+  license: string
+  copyright?: string
+  notice?: string
+}
+
+export interface Snippet {
+  id: string
+  lang: Lang
+  title: string
+  code: string
+  source?: Source
+  /** Stage 3: curated statements appended to the snippet and executed in a sandbox; the learner predicts stdout. */
+  stage3?: { harness: string }
+}
+
+export const SNIPPETS: Snippet[] = [
+  {
+    id: 'js-group-by',
+    lang: 'javascript',
+    title: 'groupBy with reduce',
+    code: `// 1. Accumulate into an object
+const groupBy = (items, fn) =>
+  items.reduce((acc, item) => {
+    const key = fn(item);
+    (acc[key] ??= []).push(item);
+    return acc;
+  }, {});`,
+    stage3: { harness: 'console.log(JSON.stringify(groupBy([1, 2, 3, 4, 5], (n) => n % 2)))' },
+  },
+  {
+    id: 'py-memo-fib',
+    lang: 'python',
+    title: 'Memoized fibonacci',
+    code: `# 1. Initialize memo table
+def fib(n, memo=None):
+    memo = memo if memo is not None else {}
+    if n < 2:
+        return n
+    if n not in memo:
+        memo[n] = fib(n - 1, memo) + fib(n - 2, memo)
+    return memo[n]`,
+    stage3: { harness: 'print(fib(10))' },
+  },
+  {
+    id: 'js-dedupe',
+    lang: 'javascript',
+    title: 'Dedupe preserving order',
+    code: `// 1. Track what we have seen
+function dedupe(items) {
+  const seen = new Set();
+  const out = [];
+  for (const x of items) {
+    if (!seen.has(x)) {
+      seen.add(x);
+      out.push(x);
+    }
+  }
+  return out;
+}`,
+    stage3: { harness: 'console.log(JSON.stringify(dedupe([3, 1, 3, 2, 1])))' },
+  },
+  {
+    id: 'py-chunk',
+    lang: 'python',
+    title: 'Chunk a list',
+    code: `# 1. Slice fixed-size windows
+def chunk(items, size):
+    out = []
+    for start in range(0, len(items), size):
+        if start < len(items):
+            out.append(items[start:start + size])
+    return out`,
+    stage3: { harness: 'print(chunk([1, 2, 3, 4, 5], 2))' },
+  },
+  {
+    id: 'c-count-positive',
+    lang: 'c',
+    title: 'Count positive values',
+    code: `// 1. Walk the array, counting positives
+int count_positive(const int *xs, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        if (xs[i] > 0) {
+            count++;
+        }
+    }
+    return count;
+}`,
+  },
+]
+</file>
+
+<file path="src/styles.css">
+:root {
+  --bg: #0b0f14; --panel: #121820; --panel2: #1a2230; --line: #243040;
+  --text: #e6edf3; --muted: #8b98a9; --accent: #58a6ff;
+  --good: #3fb950; --warn: #d29922; --bad: #f85149;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+h2, h3 { margin: 0; font-weight: 600; }
+h3 { font-size: 15px; }
+.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 24px; background: #0b0f14ee; backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; letter-spacing: .2px; }
+nav { display: flex; gap: 4px; }
+.tab { background: none; border: 0; color: var(--muted); padding: 6px 12px; border-radius: 8px; cursor: pointer; font: inherit; }
+.tab:hover { color: var(--text); background: var(--panel); }
+.tab.active { color: var(--text); background: var(--panel2); }
+.badge { margin-left: 6px; background: var(--accent); color: #04121f; border-radius: 10px; padding: 0 7px; font-size: 12px; font-weight: 600; }
+.wrap { max-width: 880px; margin: 0 auto; padding: 28px 20px 80px; }
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.between { justify-content: space-between; }
+.grow { flex: 1; min-width: 220px; }
+.center { text-align: center; align-items: center; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.mono, .code { font-family: ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace; }
+.code { margin: 0; background: #0d1117; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; line-height: 1.55; overflow: auto; white-space: pre; }
+.harness { border-style: dashed; }
+.input { background: #0d1117; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; width: auto; }
+textarea.input { width: 100%; resize: vertical; }
+.input:focus, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; font: inherit; cursor: pointer; }
+.btn:hover:not(:disabled) { border-color: #3a4a60; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #04121f; font-weight: 600; }
+.btn.ghost { background: none; }
+.btn.small { padding: 2px 10px; font-size: 13px; }
+.btn.selected { border-color: var(--accent); }
+.link { background: none; border: 0; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+.chip { display: inline-block; background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; padding: 0 9px; margin-right: 6px; font-size: 12px; color: var(--muted); }
+.steps { display: flex; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.steps li { padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+.steps li.active { color: var(--text); border-color: var(--accent); background: #58a6ff1a; }
+.banner { padding: 8px 12px; border-radius: 8px; font-weight: 600; }
+.banner.good { background: #3fb95022; color: var(--good); }
+.banner.bad { background: #f8514922; color: var(--bad); }
+.banner.warn { background: #d2992222; color: var(--warn); font-weight: 500; }
+.grade { font-size: 26px; }
+.g1 { color: var(--bad); } .g2 { color: var(--warn); } .g3 { color: var(--good); } .g4 { color: var(--accent); }
+.table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.table td { padding: 10px 6px; border-top: 1px solid var(--line); vertical-align: middle; }
+.table td:last-child { text-align: right; }
+.grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.stat { display: flex; flex-direction: column; }
+.stat b { font-size: 28px; }
+.stat span { color: var(--muted); font-size: 13px; }
+.bars { display: flex; gap: 10px; align-items: flex-end; height: 140px; margin-top: 14px; }
+.bar { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 6px; }
+.fill { width: 100%; min-height: 3px; background: var(--accent); border-radius: 4px 4px 0 0; opacity: .85; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
+.dot.good { background: var(--good); } .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+summary { cursor: pointer; }
+</file>
+
+<file path="src/TypingEngine.tsx">
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { createHighlighterCore, type HighlighterCore } from 'shiki/core'
+import { createJavaScriptRegexEngine } from 'shiki/engine/javascript'
+import type { Lang, Snippet } from './snippets'
+
+export interface Stats {
+  ms: number
+  typed: number
+  correct: number
+  wrong: number
+  hints: number
+  msPerChar: number
+  typoCost: number
+  symbols: Record<string, { hit: number; miss: number }>
+}
+
+interface Cell {
+  ch: string
+  color: string
+  line: number
+  col: number
+  indent: boolean
+  /** UTF-16 offset into the code string, the same unit tree-sitter uses. */
+  u16: number
+}
+
+interface Live {
+  idx: number
+  start: number
+  last: number
+  compEnd: number
+  typed: number
+  correct: number
+  bad: number
+  hints: number
+  streak: number
+  cost: number
+  cw: number
+  lh: number
+  composing: boolean
+  done: boolean
+  symbols: Record<string, { hit: number; miss: number }>
+}
+
+const HINT_MS = 4000
+
+let highlighter: Promise<HighlighterCore> | null = null
+function getHighlighter(): Promise<HighlighterCore> {
+  highlighter ??= createHighlighterCore({
+    themes: [import('shiki/themes/github-dark.mjs')],
+    langs: [import('shiki/langs/python.mjs'), import('shiki/langs/javascript.mjs'), import('shiki/langs/c.mjs')],
+    engine: createJavaScriptRegexEngine(),
+  }).catch((err: unknown) => {
+    highlighter = null
+    throw err
+  })
+  return highlighter
+}
+
+async function toCells(code: string, lang: Lang): Promise<Cell[]> {
+  const h = await getHighlighter()
+  const { tokens } = h.codeToTokens(code, { lang, theme: 'github-dark' })
+  const cells: Cell[] = []
+  let offset = 0
+  tokens.forEach((line, lineNo) => {
+    let col = 0
+    let leading = true
+    for (const token of line) {
+      for (const ch of token.content) {
+        const blank = ch === ' ' || ch === '\t'
+        cells.push({ ch, color: token.color ?? '#c9d1d9', line: lineNo, col, indent: leading && blank, u16: offset })
+        offset += ch.length // 2 for astral characters
+        if (!blank) leading = false
+        col++
+      }
+    }
+    if (lineNo < tokens.length - 1) {
+      cells.push({ ch: '\n', color: '#484f58', line: lineNo, col, indent: false, u16: offset })
+      offset += 1
+    }
+  })
+  return cells
+}
+
+function buildMask(cells: Cell[], masks: [number, number][]): boolean[] {
+  return cells.map((c) => masks.some(([s, e]) => c.u16 >= s && c.u16 < e))
+}
+
+const View = memo(function View({ cells, mask }: { cells: Cell[]; mask: boolean[] | null }) {
+  return (
+    <>
+      {cells.map((c, i) => (
+        <span key={i} data-i={i} data-state="untyped" data-mask={mask?.[i] ? 1 : undefined} style={{ color: c.color }}>
+          {c.ch === '\n' ? '↵\n' : c.ch}
+        </span>
+      ))}
+    </>
+  )
+})
+
+interface Props {
+  snippet: Snippet
+  /** Present => Stage 2 (cloze recall). Absent => Stage 1 (guided typing). */
+  masks?: [number, number][]
+  onDone: (stats: Stats) => void
+}
+
+export function TypingEngine({ snippet, masks, onDone }: Props) {
+  const [cells, setCells] = useState<Cell[] | null>(null)
+  const [focused, setFocused] = useState(true)
+  const code = useMemo(() => snippet.code.replace(/\r\n?/g, '\n'), [snippet.code])
+  const mask = useMemo(() => (cells && masks ? buildMask(cells, masks) : null), [cells, masks])
+  const cs: Cell[] = cells ?? []
+
+  const box = useRef<HTMLPreElement>(null)
+  const caret = useRef<HTMLDivElement>(null)
+  const ta = useRef<HTMLTextAreaElement>(null)
+  const hud = useRef<HTMLDivElement>(null)
+  const probe = useRef<HTMLSpanElement>(null)
+  const spans = useRef<HTMLElement[]>([])
+  const timers = useRef<number[]>([])
+  const focusedRef = useRef(true)
+  const doneRef = useRef(onDone)
+  doneRef.current = onDone
+  const live = useRef<Live>({
+    idx: 0, start: 0, last: 0, compEnd: 0, typed: 0, correct: 0, bad: 0, hints: 0,
+    streak: 0, cost: 0, cw: 9, lh: 22, composing: false, done: false, symbols: {},
+  })
+
+  useEffect(() => {
+    let alive = true
+    void toCells(code, snippet.lang).then((c) => {
+      if (alive) setCells(c)
+    })
+    return () => {
+      alive = false
+    }
+  }, [code, snippet.lang])
+
+  const setState = (i: number, value: string): void => {
+    const el = spans.current[i]
+    if (el) el.dataset.state = value
+  }
+  const setHud = (text: string): void => {
+    if (hud.current) hud.current.textContent = text
+  }
+  const later = (fn: () => void, ms: number): void => {
+    timers.current.push(window.setTimeout(fn, ms))
+  }
+  const accuracy = (): number => {
+    const x = live.current
+    return x.typed ? Math.round((100 * x.correct) / x.typed) : 100
+  }
+
+  function measure(): void {
+    const rect = probe.current?.getBoundingClientRect()
+    if (!rect || !rect.width) return
+    live.current.cw = rect.width / 10
+    live.current.lh = rect.height
+  }
+
+  function place(): void {
+    const x = live.current
+    const last = cs.length - 1
+    const c = cs[Math.min(x.idx, last)]
+    if (!c) return
+    const col = x.idx > last ? c.col + 1 : c.col // caret sits after the final character at the end
+    const transform = `translate3d(${col * x.cw}px,${c.line * x.lh}px,0)`
+    if (caret.current) caret.current.style.transform = transform
+    if (ta.current) ta.current.style.transform = transform // keep the IME popup at the caret
+  }
+
+  function advance(): void {
+    const x = live.current
+    if (!mask) return
+    while (x.idx < cs.length && !mask[x.idx]) {
+      setState(x.idx, 'given')
+      x.idx++
+    }
+  }
+
+  function record(symbol: string, ok: boolean): void {
+    if (/[A-Za-z0-9\s]/.test(symbol)) return
+    const s = (live.current.symbols[symbol] ??= { hit: 0, miss: 0 })
+    if (ok) s.hit++
+    else s.miss++
+  }
+
+  function finish(): void {
+    const x = live.current
+    if (x.done) return
+    x.done = true
+    const ms = x.start ? performance.now() - x.start : 0
+    const n = mask ? mask.filter(Boolean).length : x.correct
+    setHud(`${hud.current?.textContent ?? ''} · done ✓`)
+    later(() => {
+      doneRef.current({
+        ms, typed: x.typed, correct: x.correct, wrong: x.bad, hints: x.hints,
+        msPerChar: ms / Math.max(1, n), typoCost: x.cost, symbols: x.symbols,
+      })
+    }, 700)
+  }
+
+  function hint(): void {
+    const x = live.current
+    if (x.done || !mask || x.idx >= cs.length) return
+    setState(x.idx, 'hint')
+    x.hints++
+    x.idx++
+    x.last = performance.now()
+    advance()
+    place()
+    if (x.idx >= cs.length) finish()
+  }
+
+  function type(ch: string): void {
+    const x = live.current
+    if (x.done || x.idx >= cs.length) return
+    const now = performance.now()
+    x.last = now
+    if (x.start === 0) x.start = now // Stage 2 timing starts at the first keystroke, not at mount
+    const want = cs[x.idx].ch
+
+    if (mask) {
+      x.typed++
+      if (ch === want) {
+        x.correct++
+        record(want, true)
+        setState(x.idx, 'correct')
+        x.idx++
+        advance()
+      } else {
+        x.bad++
+        record(want, false)
+        const i = x.idx
+        setState(i, 'error')
+        later(() => {
+          if (spans.current[i]?.dataset.state === 'error') setState(i, 'untyped')
+        }, 180)
+      }
+      place()
+      if (x.idx >= cs.length) finish()
+      return
+    }
+
+    if (x.streak >= 3) return // bounded forced correction
+    const ok = ch === want && x.streak === 0
+    x.typed++
+    if (ok) {
+      x.correct++
+      setState(x.idx, 'correct')
+    } else {
+      x.bad++
+      x.streak++
+      x.cost++ // collateral keystroke typed past an error
+      setState(x.idx, 'error')
+    }
+    record(want, ok)
+    x.idx++
+    if (ok && ch === '\n') {
+      while (x.idx < cs.length && cs[x.idx].indent) {
+        setState(x.idx, 'auto') // auto-indent is excluded from WPM and accuracy
+        x.idx++
+      }
+    }
+    place()
+    if (x.idx >= cs.length && x.streak === 0) finish() // can't finish with uncorrected errors
+  }
+
+  function back(): void {
+    const x = live.current
+    if (mask || x.idx === 0 || x.done) return
+    x.cost++ // backspaces spent recovering
+    let i = x.idx - 1
+    while (i > 0 && spans.current[i]?.dataset.state === 'auto') {
+      setState(i, 'untyped') // roll back auto-indent atomically, then the newline before it
+      i--
+    }
+    const state = spans.current[i]?.dataset.state
+    if (state === 'correct') x.correct--
+    if (state === 'error') x.streak = Math.max(0, x.streak - 1)
+    setState(i, 'untyped')
+    x.idx = i
+    place()
+  }
+
+  function tab(): void {
+    const x = live.current
+    if (mask) {
+      hint()
+      return
+    }
+    while (x.idx < cs.length && cs[x.idx].indent && x.streak === 0) {
+      setState(x.idx, 'auto')
+      x.idx++
+    }
+    place()
+  }
+
+  function tick(): void {
+    const x = live.current
+    if (x.start === 0 || x.done) return
+    const now = performance.now()
+    if (mask) {
+      if (focusedRef.current && document.hasFocus() && now - x.last > HINT_MS) hint()
+      setHud(`recall · ${accuracy()}% acc · ${x.hints} hints`)
+      return
+    }
+    const minutes = Math.max(now - x.start, 500) / 60000 // avoid the first-tick WPM spike
+    setHud(`${Math.round(x.correct / 5 / minutes)} WPM · ${accuracy()}% acc · typo cost ${x.cost}`)
+  }
+
+  useEffect(() => {
+    if (!cells || !box.current) return
+    spans.current = Array.from(box.current.querySelectorAll<HTMLElement>('[data-i]')) // cached once; never queried per keystroke
+    measure()
+    advance()
+    place()
+    if (mask && live.current.idx >= cells.length) finish() // nothing to recall
+    ta.current?.focus()
+    const observer = new ResizeObserver(() => {
+      measure()
+      place()
+    })
+    observer.observe(box.current)
+    void document.fonts.ready.then(() => {
+      measure()
+      place()
+    })
+    const interval = window.setInterval(tick, 250)
+    const pending = timers.current
+    return () => {
+      observer.disconnect()
+      window.clearInterval(interval)
+      pending.forEach((t) => window.clearTimeout(t))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cells, mask])
+
+  if (!cells) return <div>Loading highlighter…</div>
+
+  return (
+    <div onClick={() => ta.current?.focus()}>
+      <style>{`
+        pre[data-mode="guided"] [data-state="untyped"] { opacity: .45; }
+        [data-state="error"] { background: #f8514966; border-radius: 2px; }
+        [data-mask] { display: inline-block; user-select: none; }
+        [data-mask][data-state="untyped"] { filter: blur(5px); background: #30363d; border-radius: 2px; }
+        [data-mask][data-state="correct"] { background: #23863633; }
+        [data-state="hint"] { background: #d2992244; }
+      `}</style>
+      <div ref={hud} style={{ font: '14px ui-monospace', marginBottom: 8, opacity: 0.8 }}>
+        {mask ? 'Stage 2 · recall the blurred tokens (Tab = hint)' : 'Stage 1 · type it'} — {snippet.title}
+      </div>
+      <div style={{ position: 'relative', background: '#161b22', padding: 16, borderRadius: 8, overflow: 'auto' }}>
+        <span ref={probe} style={{ position: 'absolute', visibility: 'hidden', font: '16px/22px ui-monospace,monospace' }}>
+          {'x'.repeat(10)}
+        </span>
+        <div
+          ref={caret}
+          style={{ position: 'absolute', top: 16, left: 16, width: 2, height: 22, background: '#58a6ff', transition: 'transform 60ms ease-out', willChange: 'transform' }}
+        />
+        <pre ref={box} data-mode={mask ? 'cloze' : 'guided'} style={{ margin: 0, font: '16px/22px ui-monospace,monospace', fontVariantLigatures: 'none', tabSize: 2 }}>
+          <View cells={cells} mask={mask} />
+        </pre>
+        <textarea
+          ref={ta}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          style={{ position: 'absolute', top: 16, left: 16, opacity: 0, width: 1, height: 22, border: 0, padding: 0, resize: 'none' }}
+          onFocus={() => {
+            focusedRef.current = true
+            setFocused(true)
+            live.current.last = performance.now()
+          }}
+          onBlur={() => {
+            focusedRef.current = false
+            setFocused(false)
+          }}
+          onPaste={(e) => e.preventDefault()}
+          onCompositionStart={() => {
+            live.current.composing = true
+          }}
+          onCompositionEnd={(e) => {
+            live.current.composing = false
+            live.current.compEnd = performance.now()
+            for (const ch of e.data ?? '') type(ch)
+            e.currentTarget.value = ''
+          }}
+          onInput={(e) => {
+            const t = e.currentTarget
+            const x = live.current
+            if (x.composing || performance.now() - x.compEnd < 20) {
+              t.value = '' // Safari fires input after compositionend: already handled there
+              return
+            }
+            for (const ch of t.value) type(ch)
+            t.value = ''
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (e.key === 'Tab') {
+              e.preventDefault()
+              tab()
+            } else if (e.key === 'Enter') {
+              e.preventDefault()
+              if (performance.now() - live.current.compEnd > 30) type('\n') // ignore Safari's phantom Enter
+            } else if (e.key === 'Backspace') {
+              e.preventDefault()
+              back()
+            }
+          }}
+        />
+        {!focused && (
+          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', background: '#0d1117cc', font: '14px system-ui' }}>
+            Click to focus
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+</file>
+
+<file path=".dockerignore">
+node_modules
+dist
+data
+.git
+</file>
+
+<file path=".env.example">
+# Optional. A GitHub token (no scopes needed) lifts repo-import limits from 60 to 5000 requests/hour.
+GITHUB_TOKEN=
+PORT=8787
+HOST=127.0.0.1
+DATA_DIR=./data
+</file>
+
+<file path=".gitignore">
+node_modules
+dist
+data
+public/pyodide
+.env
+</file>
+
+<file path="Dockerfile">
+FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+COPY scripts ./scripts
+RUN npm ci
+COPY . .
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_PUBLISHABLE_KEY
+ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL
+ENV VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY
+RUN npm run build
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787
+EXPOSE 8787
+CMD ["node", "server/index.mjs"]
+</file>
+
+<file path="index.html">
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fluency</title></head>
+<body style="margin:0;background:#0d1117;color:#c9d1d9;font-family:system-ui"><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+</file>
+
+<file path="LICENSE">
+MIT License
+
+Copyright (c) 2026 Ayush Mishra @ayushmishra34er
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</file>
+
+<file path="package.json">
+{
+  "name": "fluency",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "node scripts/copy-pyodide.mjs",
+    "dev": "concurrently -k -n api,web \"node server/index.mjs\" \"vite\"",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server/index.mjs",
+    "serve": "npm run build && node server/index.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
+    "express": "^5.3.0",
+    "pyodide": "^314.0.8",
+    "quickjs-emscripten": "^0.32.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "shiki": "^3.9.1",
+    "tree-sitter-wasms": "0.1.11",
+    "ts-fsrs": "^5.4.2",
+    "web-tree-sitter": "0.20.8"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^10.1.0",
+    "typescript": "^5.6.0",
+    "vite": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
+</file>
+
+<file path="README">
+OverviewMost coding practice tools optimize for either raw typing speed over random words or passive flashcard reading. Fluency bridges both by turning real production functions into a structured three-stage active recall loop—combining a zero-reconciliation typing engine, syntax-aware AST masking, FSRS-based scheduling, and isolated browser execution sandboxes.Everything runs offline-first in the browser using IndexedDB, with a lightweight embedded Node.js backend for GitHub API proxying and cross-device snapshot syncing.The Three-Stage Active Recall LoopFluency moves every code snippet through three progressive stages designed to build muscle memory, syntactic recall, and mental execution models:Stage 1 — Type (Zero-Reconciliation Engine)Built around a hidden <textarea> driving a pre-tokenized Shiki syntax-highlighted overlay (using the JS RegExp engine with lazy per-language chunk loading).Keystrokes mutate DOM refs and dataset.state directly so React never re-renders while typing.Features a GPU-accelerated translate3d caret, 250 ms HUD updates, auto-indent skipping (excluded from WPM and accuracy), 3-consecutive-error blocking with typo-cost tracking, paste blocking, focus overlay, IME composition guards, and Safari double-Enter protection.Records your typing speed as the card's personal baseline for future recall sessions.Stage 2 — Recall (AST-Driven Cloze Masking)Uses Tree-sitter (web-tree-sitter 0.20.8) to parse the snippet's Abstract Syntax Tree and blur load-bearing tokens—keywords, operators, called functions/methods, and non-numeric literals—ramping from roughly 20% to 35% across reviews.Emoji-safe offset alignment ensures masks never drift on Unicode text.Wrong keystrokes flash red without advancing; pressing Tab or pausing for 4 seconds while focused reveals a hint (counted against accuracy). Timing starts on the first keystroke so reading time never penalizes recall speed.Stage 3 — Predict (Sandboxed Code Execution)Runs curated execution harnesses live inside isolated browser sandboxes and asks you to predict the printed output before revealing the result. A wrong prediction caps the card's grade at Hard.JavaScript Sandbox: Executes in QuickJS compiled to WASM (quickjs-emscripten) with no network access, a strict memory cap, and an execution deadline that interrupts infinite loops.Python Sandbox: Executes inside a self-hosted isolated Web Worker (no external CDN dependency) with fresh variable scope per run and automatic worker termination on timeout.Security Boundary: Only curated built-in harnesses execute; user-imported repository code is never run.Implicit FSRS Scheduling & Queue ManagementImplicit Grading: No mandatory self-rating prompts—accuracy, hint usage, and recall speed relative to your Stage 1 baseline automatically map to Again, Hard, Good, or Easy (with manual override buttons available on the results screen).Spaced Repetition (ts-fsrs): Schedules reviews targeting 90% retention, persisting cards, review logs, and imported snippets locally in IndexedDB.Interleaved Daily Queue: Prioritizes due cards first, enforces a daily cap of 5 new cards (tracked from review history), re-queues missed cards 3 cards later, interleaves languages, and avoids back-to-back snippets from the same source file.Multi-Source Snippet IngestionFluency lets you practice on real-world code from three sources—all filtered through the same AST quality pipeline:Public GitHub Repositories: Paste any GitHub URL to fetch files via the CORS-open Git Trees API and raw file endpoints (sampling ~20 files per import to prevent browser memory spikes). Enforces a strict permissive license gate (MIT, Apache-2.0, BSD, ISC, 0BSD, Unlicense only; copyleft/GPL repos are rejected) and preserves LICENSE copyright and NOTICE attribution beneath every snippet.Local File Upload & Direct Paste: Processed 100% locally in the browser and labeled local (private)—nothing leaves your device.AST Quality Filter: Tree-sitter extracts clean, self-contained functions across JavaScript, Python, and C (5–25 lines, 80–700 characters, <=96 character line width, <=30% comment lines, nesting depth <=4, at least one branch or chained call, dedented tabs/CRLF, deduplicated, and lookup tables rejected).Architecture & Tech StackLayerTechnologyRoleFrontendVite, React, TypeScript (Strict)Practice stepper, Library, 7-day Stats chart, and Sync UISyntax & TypingShiki (lazy chunks), DOM Refs, GPU translate3dZero-reconciliation typing overlay and caret renderingAST & Extractionweb-tree-sitter (pinned 0.20.8)Client-side function extraction and cloze token masking (JS, Python, C)Spaced Repetitionts-fsrs, IndexedDBImplicit FSRS scheduling (90% retention) and offline-first persistenceExecution SandboxesQuickJS WASM, Self-Hosted Python WorkerIsolated Stage 3 output prediction with memory and timeout guardsEmbedded BackendNode.js 20+ (server/index.mjs)Serves built assets, proxies GitHub API (allowlisted), and stores sync snapshotsDeploymentDocker (Dockerfile)Single-container deployment for Render, Railway, or Fly.ioGetting StartedPrerequisitesNode.js 20+npm (included with Node.js)Local Development# 1. Clone the repository
+git clone https://github.com/<your-username>/<your-repo-name>.git
+cd <your-repo-name>
+
+# 2. Install dependencies
+npm install
+
+# 3. (Optional) Configure environment variables
+cp .env.example .env
+
+# 4. Run typecheck and start the dev server
+npm run typecheck
+npm run dev
+Open http://localhost:5173 in Chrome (or Firefox/Safari). The first Python Stage 3 run takes a few seconds while the self-hosted Python worker initializes.Environment VariablesVariableRequiredDescriptionGITHUB_TOKENNoPersonal access token (no scopes required) used by server/index.mjs to raise the GitHub API rate limit from 60 to 5,000 requests/hour.PORTNoPort for the embedded Node server in production (defaults to platform or server default).Production & Docker DeploymentFluency ships with a Dockerfile and an embedded Node server (server/index.mjs) that serves both the built frontend and API routes from a single process:# Build and run with Docker
+docker build -t fluency .
+docker run -p 3000:3000 -e GITHUB_TOKEN=your_token_here fluency
+To deploy on Render, Railway, or Fly.io, connect your GitHub repository, select Docker (or Node 20+), and optionally add GITHUB_TOKEN in your hosting environment variables.Current Scope & RoadmapCurrent ScopeStage 3 output prediction is active on built-in JavaScript and Python harnesses (imported snippets and C snippets complete Stages 1 and 2).Cross-device sync currently uses private snapshot sync codes rather than full user accounts.Planned Milestonesv1.1 — Comment Skip & Naming Polish: Auto-skip code comments (excluded from WPM/accuracy) via Tree-sitter nodes and improve anonymous function titling.v1.2 — Custom Output Tests: Allow users to attach one-line Stage 3 test calls to their own imported/pasted snippets, validated automatically in the sandbox.v1.3 — User Accounts & Cloud Sync: Replace sync codes with Supabase Auth (Google OAuth + Email Magic Link) and Postgres Row-Level Security, merging local IndexedDB progress on first sign-in.v1.4 — On-Screen Keyboard Heatmap: Live visual keyboard underneath the editor highlighting pressed keys and per-key error heatmaps.LicenseThis project is licensed under the MIT License. See LICENSE for details.
+</file>
+
+<file path="README.md">
+# Fluency
+
+Learn to write code from memory. Fluency turns real functions (your own files, or permissively licensed GitHub repos) into a three-stage drill, then schedules reviews with spaced repetition (FSRS).
+
+1. **Type** it with live syntax highlighting (new cards only).
+2. **Recall** it: key tokens are blurred (keywords, operators, called methods) and you type just those.
+3. **Predict** the output: the snippet runs in a sandbox and you guess what it prints (JavaScript and Python).
+
+Grading is implicit (accuracy, hints, speed against your own typing baseline, plus the prediction result) and you can override it on the result screen.
+
+## Run it
+
+Requires **Node 20+**.
+
+```bash
+npm install        # also copies the Python runtime (Pyodide) into public/pyodide
+npm run dev        # API on :8787 + Vite on :5173  ->  open http://localhost:5173
+```
+
+Production-style (one process serves the API and the built app):
+
+```bash
+npm run serve      # build + start  ->  http://localhost:8787
+```
+
+Optional environment variables (see `.env.example`; set them in your shell or hosting dashboard, `.env` is not loaded automatically):
+
+| Variable | Purpose |
+|---|---|
+| `GITHUB_TOKEN` | Lifts GitHub repo import from 60 to 5000 requests/hour. A token with **no scopes** is enough. |
+| `PORT`, `HOST` | Defaults `8787`, `127.0.0.1`. Hosts need `HOST=0.0.0.0`. |
+| `DATA_DIR` | Where sync snapshots are stored (default `./data`). Mount a persistent volume here when deploying. |
+
+## Architecture
+
+```
+src/                     React 18 + TypeScript (strict)
+  TypingEngine.tsx       zero-reconciliation typing surface (refs + dataset, GPU caret, IME-safe)
+  ingest/                tree-sitter function extraction + quality filters; GitHub import (Trees + raw)
+  recall/                cloze masking, FSRS (ts-fsrs), IndexedDB (items + append-only review log)
+  sandbox/               QuickJS-in-WASM (JS) and Pyodide-in-a-Worker (Python), with hard timeouts
+  stages/Predict.tsx     Stage 3
+  views/                 Library, Stats, Sync
+server/index.mjs         Express: static app, GitHub proxy (token, cache, allowlist), sync snapshots
+public/py-worker.js      Pyodide worker (killed on timeout)
+```
+
+All learning state lives in the browser (IndexedDB). The backend is optional: without it everything works except sync and the higher GitHub rate limit.
+
+## Safety model (read before deploying publicly)
+
+- **Imported repo code is never executed.** Only the curated `stage3.harness` snippets in `src/snippets.ts` run, and only in sandboxes (QuickJS: no DOM/network/Node APIs, 32 MB cap, 1.5 s deadline; Python: separate worker, 4 s kill-switch, fresh namespace per run).
+- **Do not add a feature that runs arbitrary imported code on a server.** C has no Stage 3 for this reason.
+- The sync code is a bearer secret, not an account system. Fine for a personal/portfolio deployment; add real auth before storing anything sensitive.
+- GitHub import only accepts MIT, Apache-2.0, BSD-2/3, ISC, 0BSD, Unlicense, and shows license, commit, copyright line and NOTICE text under every snippet. Pasted/uploaded code stays local.
+
+## Deploy
+
+**Docker** (any host that runs containers): `docker build -t fluency . && docker run -p 8787:8787 -v fluency-data:/app/data -e GITHUB_TOKEN=... fluency`
+
+**Render / Railway / Fly**: one Node web service. Build `npm install && npm run build`, start `npm start`, set `HOST=0.0.0.0`, add a persistent disk at `DATA_DIR` if you want sync to survive redeploys.
+
+## Adding things
+
+- **A language:** copy `tree-sitter-<lang>.wasm` from `node_modules/tree-sitter-wasms/out/` into `public/`, add an entry to `LANGS` in `src/ingest/extract.ts`, add the Shiki grammar in `src/TypingEngine.tsx`.
+- **A Stage 3 snippet:** add `stage3: { harness: 'print(my_fn(3))' }` to a snippet in `src/snippets.ts`. The expected output is computed by actually running it, so there is nothing to keep in sync.
+
+## Known limits
+
+- Stage 3 only exists for the built-in curated snippets. Imported snippets get Stages 1 and 2.
+- Python's first run downloads and starts a ~14 MB runtime (self-hosted, then cached); it is pre-warmed while you type.
+- Grading thresholds are sensible defaults, not fitted to data. Every review is logged (`revlog`) so they can be tuned later.
+- Not tested in Safari or on mobile keyboards.
+
+## Third-party licenses
+
+React, Express, Shiki, web-tree-sitter, tree-sitter-wasms, ts-fsrs, quickjs-emscripten: MIT. Pyodide: MPL-2.0. Check each package's license file before redistributing.
+</file>
+
+<file path="tsconfig.json">
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["vite/client"]
+  },
+  "include": ["src"]
+}
+</file>
+
+<file path="vite.config.ts">
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: { proxy: { '/api': 'http://127.0.0.1:8787' } },
+})
+</file>
+
+</files>
